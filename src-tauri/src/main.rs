@@ -1,25 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // Old registrations can still invoke this binary while Codex is running.
+    // Never start the desktop shell, store tool data or block the current turn.
     if std::env::args().skip(1).any(|arg| arg == "--hook") {
-        if let Err(error) = codex_atlas_lib::record_codex_hook_event() {
-            // Hook failures must never block a Codex turn. Keep diagnostics on
-            // stderr for manual invocation while returning success to Codex.
-            eprintln!("Codex Atlas hook failed: {error}");
-        }
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         return;
     }
-    // Keep legacy hook cleanup usable from an already-built desktop binary.
-    if std::env::args().skip(1).any(|arg| arg == "--install-hook") {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| matches!(arg.as_str(), "--remove-hook" | "--install-hook"))
+    {
         match codex_atlas_lib::remove_codex_hook_now() {
-            Ok(status) => {
-                println!(
-                    "Codex Atlas hook installed: {} (enabled={})",
-                    status.hooks_path, status.enabled
-                );
-            }
+            Ok(count) => println!("Legacy Atlas hooks removed from {count} configuration files"),
             Err(error) => {
-                eprintln!("Codex Atlas hook installation failed: {error}");
+                eprintln!("Legacy Atlas hook cleanup failed: {error}");
                 std::process::exit(1);
             }
         }

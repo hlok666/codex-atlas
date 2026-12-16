@@ -1,3 +1,10 @@
+# Codex Atlas 0.1.52 发布说明
+
+- Windows 端优先使用 npm 安装的 Codex CLI，兼容 0.177.4 的原生程序目录。修复更新 CLI 后仍使用桌面版旧程序的问题。
+- 运行设置显示实时事件连接、最近一次本地扫描时间和运行中的会话数。独立终端继续通过本地进程和会话记录监控。
+- 移除状态 Hook 安装入口。检测到旧版 Atlas Hook 时可手动清理，修改前会备份。启动时不再重写第三方 Hook 或调整超时。
+- 移除 Paseo 启动、导入和 Hook 安装相关代码。桌面端与 Android 端统一为 0.1.52，Android 版本号为 47。
+
 # Codex Atlas 0.1.51 发布说明
 
 - 修复激活会话后再次打开时出现 `This conversation is open in another app` 的重复会话占用问题。

@@ -658,9 +658,6 @@ class AtlasBridgeClient(
         throw failure ?: IllegalStateException("No Atlas Bridge URL configured")
     }
 
-    fun importAllPaseoAny(fallbackUrl: String = "") =
-        postAny("/v1/paseo/import-all", "{}", fallbackUrl)
-
     private fun postAny(path: String, body: String, fallbackUrl: String) {
         val candidates = bridgeCandidates(baseUrl, fallbackUrl)
         var failure: Throwable? = null

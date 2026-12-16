@@ -1,6 +1,6 @@
 [package]
 name = "codex-atlas"
-version = "0.1.51"
+version = "0.1.52"
 description = "Codex Atlas desktop session control plane"
 authors = ["Huang Weicong <35128496+hlok666@users.noreply.github.com>"]
 license-file = "../LICENSE"
@@ -18,6 +18,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml_edit = "0.25"
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 walkdir = "2"

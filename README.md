@@ -4,11 +4,15 @@
 
 Codex Atlas 是一个面向 Codex CLI 的原生会话控制中心。它读取本机已有的 Codex 会话，识别真实运行状态，在桌面端和 Android 端提供统一的搜索、恢复、消息提交、异常监控与设备连接体验。
 
-> 当前版本：`0.1.42` · Windows 桌面端 + Android 伴侣
+> 当前版本 `0.1.52` · Windows 桌面端 + Android 伴侣
 
 [项目主页](https://github.com/hlok666/codex-atlas) · [下载 Releases](https://github.com/hlok666/codex-atlas/releases) · [许可证](LICENSE)
 
 ## 核心能力
+
+会话监控无需安装 Hook。Atlas 通过 Codex app-server 接收已连接会话的事件，并通过本地进程和会话记录跟踪独立终端。在「运行设置 → 会话监控」可以查看最近扫描时间和运行中的会话数。检测到旧版 Atlas Hook 时，可手动清理，修改前会自动备份对应文件。
+
+Windows 版优先使用 npm 安装的 Codex CLI。电脑上只有 Codex 桌面版时，Atlas 会尝试使用随附的 CLI。
 
 - 会话索引：扫描 `state_5.sqlite`、rollout JSONL、进程树、writer lock 和 Codex app-server 事件，识别从 Atlas 外启动的会话。
 - 会话管理：首页显示最近 5 个会话；按标题、提示词、工作区、分支和对话内容搜索；快速打开工作区。

@@ -60,9 +60,9 @@ import {
   X,
 } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
-import { checkDesktopUpdate, checkSkillUpdates, classifyCodexFailure, closeDesktopWindow, configureMobileBridge, createCodexSession, decideRecovery, deleteSkills, detectDesktopPlatform, downloadDesktopUpdate, exitCodexSession, floatingWindowHeartbeat, getCcSwitchBalance, getCcSwitchProviderBalances, getCodexHookStatus, getCodexInfo, getCodexModels, getCodexRuntimeDefaults, getComputerUseStatus, getMobileBridgeConfig, getServerTunnelProgress, getServerTunnelStatus, getSkillDetail, getVoiceServiceProgress, getVoiceServiceStatus, inputCodexContinue, installCodexHook, installDesktopUpdate, installServerTunnel, installVoiceService, invokeDesktop, listCodexSessions, listInstalledSkills, listRunningCodexSessions, listenDesktopEvent, minimizeDesktopWindow, normalizeRecoveryAttempts, openExternalUrl, openWorkspace as openWorkspacePath, repairComputerUse, resumeCodexSession, searchCodexSessions, sendCodexContinue, sendFloatingMessage, sendTerminalInput, setCodexDefaults, setDesktopAutoContinue, setDesktopRecoveryAttempts, setFloatingAlwaysOnTop, setFloatingWindowShape, setFloatingWindowSize, setFloatingWindowVisible, setSkillsEnabled, showMainDesktopWindow, startDesktopWindowDrag, startMobileBridgeTunnel, startServerTunnel, stopMobileBridgeTunnel, stopServerTunnel, toggleMaximizeDesktopWindow, updateCodex, updateSkills } from './lib/atlasBridge'
+import { checkDesktopUpdate, checkSkillUpdates, classifyCodexFailure, closeDesktopWindow, configureMobileBridge, createCodexSession, decideRecovery, deleteSkills, detectDesktopPlatform, downloadDesktopUpdate, exitCodexSession, floatingWindowHeartbeat, getCcSwitchBalance, getCcSwitchProviderBalances, getCodexMonitorStatus, getCodexInfo, getCodexModels, getCodexRuntimeDefaults, getComputerUseStatus, getMobileBridgeConfig, getServerTunnelProgress, getServerTunnelStatus, getSkillDetail, getVoiceServiceProgress, getVoiceServiceStatus, inputCodexContinue, removeLegacyHooks, installDesktopUpdate, installServerTunnel, installVoiceService, invokeDesktop, listCodexSessions, listInstalledSkills, listRunningCodexSessions, listenDesktopEvent, minimizeDesktopWindow, normalizeRecoveryAttempts, openExternalUrl, openWorkspace as openWorkspacePath, repairComputerUse, resumeCodexSession, searchCodexSessions, sendCodexContinue, sendFloatingMessage, sendTerminalInput, setCodexDefaults, setDesktopAutoContinue, setDesktopRecoveryAttempts, setFloatingAlwaysOnTop, setFloatingWindowShape, setFloatingWindowSize, setFloatingWindowVisible, setSkillsEnabled, showMainDesktopWindow, startDesktopWindowDrag, startMobileBridgeTunnel, startServerTunnel, stopMobileBridgeTunnel, stopServerTunnel, toggleMaximizeDesktopWindow, updateCodex, updateSkills } from './lib/atlasBridge'
 import type { DesktopUpdateInfo, DesktopUpdateProgress } from './lib/atlasBridge'
-import type { CcSwitchProviderBalance, CodexHookStatus, CodexModelOption, ComputerUseStatus, DesktopCommandError, DesktopSessionRecord, FloatingAttachment, FloatingInputMode, MobileBridgeConfig, MobileBridgeSettings, NewCodexSessionRequest, RunningCodexSession, ServerTunnelInstallRequest, ServerTunnelProgress, ServerTunnelStatus, SkillDetail, SkillRecord, VoiceServiceProgress, VoiceServiceStatus } from './lib/atlasBridge'
+import type { CcSwitchProviderBalance, CodexMonitorStatus, CodexModelOption, ComputerUseStatus, DesktopCommandError, DesktopSessionRecord, FloatingAttachment, FloatingInputMode, MobileBridgeConfig, MobileBridgeSettings, NewCodexSessionRequest, RunningCodexSession, ServerTunnelInstallRequest, ServerTunnelProgress, ServerTunnelStatus, SkillDetail, SkillRecord, VoiceServiceProgress, VoiceServiceStatus } from './lib/atlasBridge'
 import { FloatingSessionTargetLock } from './lib/floatingSessionTarget'
 import { appendFloatingReply, splitFloatingReply } from './lib/floatingReply'
 import { ATLAS_GITHUB_REPOSITORY, ATLAS_GITHUB_URL, ATLAS_RELEASES_URL } from './lib/projectMeta'
@@ -288,10 +288,10 @@ const uiText = {
     appliedNewResumes: '应用于新 resume', permissionField: '权限', scanOnLaunch: '启动时扫描', refreshOnLaunch: 'Atlas 启动时刷新本地索引',
     recoveryGuardrails: '恢复保护', pauseBalance: '暂停余额不足；临时错误按重试上限处理', retryLimit: '自动重试上限', retryLimitDescription: '输入次数后停止；留空表示无限重试', retryLimitPlaceholder: '留空 = 无限', unlimited: '无限', on: '开启', off: '关闭', desktopStatusObject: '桌面状态组件', keepObject: '保持小组件置顶显示',
     codexVersion: 'Codex 版本', detectedCli: '从已安装的 CLI 检测', installedBadge: '已安装', detecting: '检测中…', readyResume: '可执行 resume 命令', checkUpdates: '用 npm 更新', atlasProject: 'Codex Atlas', atlasProjectDescription: '项目主页与 GitHub Release', openProject: '打开项目', openRelease: '打开 Release',
-    packageManager: 'npm install -g @openai/codex@latest', codexStatusHook: 'Codex 状态 Hook', officialEvents: '优先读取官方事件，再用进程与 rollout 兜底',
+    packageManager: 'npm install -g @openai/codex@latest', monitorTitle: '会话监控', monitorDetail: '无需安装 Hook',
     voiceService: 'Atlas 语音服务', voiceServiceDescription: 'Atlas 本地 STT / TTS', voiceServiceReady: '语音服务已就绪', voiceServiceMissing: '尚未安装本地语音', voiceServiceDaemonStopped: 'Atlas 语音服务未运行', voiceServiceInstalling: '正在安装…', installVoiceService: '安装', repairVoiceService: '修复', voiceServiceDaemon: 'Atlas voice daemon', voiceServiceModels: '语音模型', voiceServiceProvider: '本地模型 · Parakeet + Kokoro', voiceServiceChecking: '检测中…', voiceServiceInstallFailed: '语音服务安装失败',
-    connected: '状态正常', configuredWaiting: '等待首次事件', notConfigured: '未配置', sessionEvents: '个会话事件', refreshHook: '刷新 Hook 状态', recoverSession: '恢复监控', runningNow: '正在运行',
-    repairHook: '重新安装 / 修复', installHook: '安装状态 Hook', browserWindowControls: '浏览器预览不支持窗口控制', desktopWindowUnavailable: '桌面窗口命令尚未连接',
+    monitorConnected: '实时事件已连接', localOnly: '本地扫描', startingMonitor: '等待扫描', monitorStale: '扫描延迟', refreshMonitor: '刷新监控状态', recoverSession: '恢复监控', runningNow: '正在运行',
+    cleanupHooks: '清理旧版 Atlas Hook', browserWindowControls: '浏览器预览不支持窗口控制', desktopWindowUnavailable: '桌面窗口命令尚未连接',
     desktopNotificationsOn: '桌面通知已开启', desktopNotificationsOff: '桌面通知已关闭', browserPreviewSessions: '浏览器预览使用演示会话', noReadableSessions: '未找到可读的 Codex 会话',
     scanComplete: '已扫描', sessionUnit: '个 Codex 会话', providerBalanceLow: '检测到供应商余额不足，已停止自动继续', retriesStopped: '连续 {count} 次失败，自动继续已停止',
     continueSent: '已自动发送 continue · {attempt}/{max}', waitingManual: 'Codex 任务异常，等待人工处理', resumePrepared: '已准备 resume · {title}', resumeOpened: '已打开 codex resume · {title}',
@@ -336,10 +336,10 @@ const uiText = {
     appliedNewResumes: 'Applied to new resumes', permissionField: 'PERMISSION', scanOnLaunch: 'Scan on launch', refreshOnLaunch: 'Refresh the local index when Atlas opens',
     recoveryGuardrails: 'Recovery guardrails', pauseBalance: 'Pause balance failures; transient errors follow the retry limit', retryLimit: 'Automatic retry limit', retryLimitDescription: 'Stop after this many attempts; leave blank for unlimited retries', retryLimitPlaceholder: 'Blank = unlimited', unlimited: 'Unlimited', on: 'On', off: 'Off', desktopStatusObject: 'Desktop status object', keepObject: 'Keep the small status object above other apps',
     codexVersion: 'Codex version', detectedCli: 'Detected from the installed CLI', installedBadge: 'INSTALLED', detecting: 'Detecting…', readyResume: 'Ready for resume commands', checkUpdates: 'Update with npm', atlasProject: 'Codex Atlas', atlasProjectDescription: 'Project home and GitHub releases', openProject: 'Open project', openRelease: 'Open Release',
-    packageManager: 'npm install -g @openai/codex@latest', codexStatusHook: 'Codex status hook', officialEvents: 'Official events first, with process and rollout fallbacks',
+    packageManager: 'npm install -g @openai/codex@latest', monitorTitle: 'Session monitoring', monitorDetail: 'No hook required',
     voiceService: 'Atlas voice service', voiceServiceDescription: 'Atlas local STT / TTS', voiceServiceReady: 'Voice service is ready', voiceServiceMissing: 'Local voice is not installed', voiceServiceDaemonStopped: 'Atlas voice service is not running', voiceServiceInstalling: 'Installing…', installVoiceService: 'Install', repairVoiceService: 'Repair', voiceServiceDaemon: 'Atlas voice daemon', voiceServiceModels: 'Voice models', voiceServiceProvider: 'Local models · Parakeet + Kokoro', voiceServiceChecking: 'Checking…', voiceServiceInstallFailed: 'Voice service installation failed',
-    connected: 'Monitoring', configuredWaiting: 'Waiting for first event', notConfigured: 'Not configured', sessionEvents: 'session events', refreshHook: 'Refresh hook status', recoverSession: 'Recover monitor', runningNow: 'Running now',
-    repairHook: 'Repair hook', installHook: 'Install status hook', browserWindowControls: 'Window controls are unavailable in browser preview', desktopWindowUnavailable: 'Desktop window command is unavailable',
+    monitorConnected: 'Live events connected', localOnly: 'Local scan', startingMonitor: 'Waiting for scan', monitorStale: 'Scan delayed', refreshMonitor: 'Refresh monitoring status', recoverSession: 'Recover monitor', runningNow: 'Running now',
+    cleanupHooks: 'Remove legacy Atlas hooks', browserWindowControls: 'Window controls are unavailable in browser preview', desktopWindowUnavailable: 'Desktop window command is unavailable',
     desktopNotificationsOn: 'Desktop notifications on', desktopNotificationsOff: 'Desktop notifications off', browserPreviewSessions: 'Browser preview uses demo sessions', noReadableSessions: 'No readable Codex sessions found',
     scanComplete: 'Scanned', sessionUnit: 'Codex sessions', providerBalanceLow: 'Insufficient provider balance detected; automatic continue stopped', retriesStopped: 'Automatic continue stopped after {count} failures',
     continueSent: 'Automatically sent continue · {attempt}/{max}', waitingManual: 'Codex task needs attention', resumePrepared: 'Resume prepared · {title}', resumeOpened: 'Opened codex resume · {title}',
@@ -700,7 +700,7 @@ function App() {
   const previousBalanceRef = useRef<number | undefined>(undefined)
   const sessionItemsRef = useRef<Session[]>([])
   const [desktopPlatform] = useState(() => detectDesktopPlatform())
-  const [hookStatus, setHookStatus] = useState<CodexHookStatus | null>(null)
+  const [monitorStatus, setMonitorStatus] = useState<CodexMonitorStatus | null>(null)
   const [mobileBridge, setMobileBridge] = useState<MobileBridgeConfig | null>(null)
   const [serverTunnel, setServerTunnel] = useState<ServerTunnelStatus | null>(null)
   const [newSessionOpen, setNewSessionOpen] = useState(false)
@@ -763,7 +763,7 @@ function App() {
       'get_computer_use_status',
       'repair_computer_use',
       'get_balance',
-      'install_codex_hook',
+      'remove_legacy_hooks',
       'install_voice_service',
       'set_codex_defaults',
       'update_codex',
@@ -832,19 +832,19 @@ function App() {
   }, [retryLimitValue])
 
   useEffect(() => {
-    if (desktopPlatform === 'browser') return
+    if (desktopPlatform === 'browser' || activeNav !== 'runtime') return
     let disposed = false
-    const refreshHookStatus = async () => {
-      const status = await getCodexHookStatus()
-      if (!disposed && status) setHookStatus(status)
+    const refreshMonitorStatus = async () => {
+      const status = await getCodexMonitorStatus()
+      if (!disposed && status) setMonitorStatus(status)
     }
-    void refreshHookStatus()
-    const timer = window.setInterval(() => void refreshHookStatus(), 10_000)
+    void refreshMonitorStatus()
+    const timer = window.setInterval(() => void refreshMonitorStatus(), 5_000)
     return () => {
       disposed = true
       window.clearInterval(timer)
     }
-  }, [desktopPlatform])
+  }, [desktopPlatform, activeNav])
 
   useEffect(() => {
     if (desktopPlatform === 'browser') return
@@ -1439,7 +1439,7 @@ function App() {
           {activeNav === 'integrations' && <IntegrationsView language={language} providerBalances={providerBalances} ccSwitchCheckedAt={ccSwitchCheckedAt} setCcSwitchCheckedAt={setCcSwitchCheckedAt} showToast={showToast} />}
           {activeNav === 'skills' && <SkillsView language={language} skills={installedSkills} setSkills={setInstalledSkills} loadState={skillsLoadState} setLoadState={setSkillsLoadState} showToast={showToast} />}
           {activeNav === 'floating' && <FloatingView language={language} sessions={sessionItems} providerBalances={providerBalances} floatingEnabled={floatingEnabled} onToggleFloating={() => void toggleFloatingWindow()} floatingLaunchOnStart={floatingLaunchOnStart} setFloatingLaunchOnStart={setFloatingLaunchOnStart} notifyEnabled={notifyEnabled} setNotifyEnabled={setNotifyEnabled} activateSession={activateSession} inputContinue={inputContinue} showToast={showToast} />}
-          {activeNav === 'runtime' && <RuntimeView language={language} codexVersion={codexVersion} setCodexVersion={setCodexVersion} codexProvider={codexProvider} codexModels={codexModels} codexModelsLoading={codexModelsLoading} codexModelsError={codexModelsError} onRefreshCodexModels={async () => { setCodexModelsLoading(true); setCodexModelsError(''); const defaults = await getCodexRuntimeDefaults(); if (defaults) { setCodexModels(defaults.models || []); setCodexModelsError(defaults.error || ''); if (defaults.provider) setCodexProvider(defaults.provider) } else { const models = await getCodexModels(); if (models) setCodexModels(models); else setCodexModelsError(language === 'zh' ? '无法读取当前供应商模型' : 'Could not read models from the active provider') }; setCodexModelsLoading(false) }} defaultModel={defaultModel} setDefaultModel={setDefaultModel} setDefaultPermission={setDefaultPermission} defaultPermission={defaultPermission} defaultReasoningEffort={defaultReasoningEffort} setDefaultReasoningEffort={setDefaultReasoningEffort} autoScan={autoScan} setAutoScan={setAutoScan} hookStatus={hookStatus} setHookStatus={setHookStatus} mobileBridge={mobileBridge} setMobileBridge={setMobileBridge} serverTunnel={serverTunnel} setServerTunnel={setServerTunnel} showToast={showToast} />}
+          {activeNav === 'runtime' && <RuntimeView language={language} codexVersion={codexVersion} setCodexVersion={setCodexVersion} codexProvider={codexProvider} codexModels={codexModels} codexModelsLoading={codexModelsLoading} codexModelsError={codexModelsError} onRefreshCodexModels={async () => { setCodexModelsLoading(true); setCodexModelsError(''); const defaults = await getCodexRuntimeDefaults(); if (defaults) { setCodexModels(defaults.models || []); setCodexModelsError(defaults.error || ''); if (defaults.provider) setCodexProvider(defaults.provider) } else { const models = await getCodexModels(); if (models) setCodexModels(models); else setCodexModelsError(language === 'zh' ? '无法读取当前供应商模型' : 'Could not read models from the active provider') }; setCodexModelsLoading(false) }} defaultModel={defaultModel} setDefaultModel={setDefaultModel} setDefaultPermission={setDefaultPermission} defaultPermission={defaultPermission} defaultReasoningEffort={defaultReasoningEffort} setDefaultReasoningEffort={setDefaultReasoningEffort} autoScan={autoScan} setAutoScan={setAutoScan} monitorStatus={monitorStatus} setMonitorStatus={setMonitorStatus} mobileBridge={mobileBridge} setMobileBridge={setMobileBridge} serverTunnel={serverTunnel} setServerTunnel={setServerTunnel} showToast={showToast} />}
           </main>
         </div>
 
@@ -1925,7 +1925,7 @@ function FloatingView({ language, sessions: items, providerBalances, floatingEna
   </>
 }
 
-function RuntimeView({ language, codexVersion, setCodexVersion, codexProvider, codexModels, codexModelsLoading, codexModelsError, onRefreshCodexModels, defaultModel, setDefaultModel, defaultPermission, setDefaultPermission, defaultReasoningEffort, setDefaultReasoningEffort, autoScan, setAutoScan, hookStatus, setHookStatus, mobileBridge, setMobileBridge, serverTunnel, setServerTunnel, showToast }: { language: 'zh' | 'en'; codexVersion: string; setCodexVersion: (value: string) => void; codexProvider: string; codexModels: CodexModelOption[]; codexModelsLoading: boolean; codexModelsError: string; onRefreshCodexModels: () => Promise<void>; defaultModel: string; setDefaultModel: (value: string) => void; defaultPermission: string; setDefaultPermission: (value: string) => void; defaultReasoningEffort: string; setDefaultReasoningEffort: (value: string) => void; autoScan: boolean; setAutoScan: (value: boolean) => void; hookStatus: CodexHookStatus | null; setHookStatus: (value: CodexHookStatus | null) => void; mobileBridge: MobileBridgeConfig | null; setMobileBridge: (value: MobileBridgeConfig | null) => void; serverTunnel: ServerTunnelStatus | null; setServerTunnel: (value: ServerTunnelStatus | null) => void; showToast: (message: string) => void }) {
+function RuntimeView({ language, codexVersion, setCodexVersion, codexProvider, codexModels, codexModelsLoading, codexModelsError, onRefreshCodexModels, defaultModel, setDefaultModel, defaultPermission, setDefaultPermission, defaultReasoningEffort, setDefaultReasoningEffort, autoScan, setAutoScan, monitorStatus, setMonitorStatus, mobileBridge, setMobileBridge, serverTunnel, setServerTunnel, showToast }: { language: 'zh' | 'en'; codexVersion: string; setCodexVersion: (value: string) => void; codexProvider: string; codexModels: CodexModelOption[]; codexModelsLoading: boolean; codexModelsError: string; onRefreshCodexModels: () => Promise<void>; defaultModel: string; setDefaultModel: (value: string) => void; defaultPermission: string; setDefaultPermission: (value: string) => void; defaultReasoningEffort: string; setDefaultReasoningEffort: (value: string) => void; autoScan: boolean; setAutoScan: (value: boolean) => void; monitorStatus: CodexMonitorStatus | null; setMonitorStatus: (value: CodexMonitorStatus | null) => void; mobileBridge: MobileBridgeConfig | null; setMobileBridge: (value: MobileBridgeConfig | null) => void; serverTunnel: ServerTunnelStatus | null; setServerTunnel: (value: ServerTunnelStatus | null) => void; showToast: (message: string) => void }) {
   const [saving, setSaving] = useState(false)
   const [updatingCodex, setUpdatingCodex] = useState(false)
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateInfo | null>(null)
@@ -2079,18 +2079,19 @@ function RuntimeView({ language, codexVersion, setCodexVersion, codexProvider, c
       window.clearInterval(timer)
     }
   }, [])
-  const refreshHookStatus = async () => {
-    const status = await getCodexHookStatus()
-    if (status) setHookStatus(status)
-    return status
-  }
-  const installHook = async () => {
-    const status = await installCodexHook()
-    if (status) {
-      setHookStatus(status)
-      showToast(language === 'zh' ? '状态 hook 已安装；在新 Codex 会话中用 /hooks 确认一次' : 'Status hook installed; approve it once with /hooks in a new Codex session')
-    } else {
-      showToast(language === 'zh' ? '桌面壳不可用，无法安装 hook' : 'Desktop shell unavailable; hook was not installed')
+  const [monitorBusy, setMonitorBusy] = useState(false)
+  const refreshMonitor = async (cleanup = false) => {
+    setMonitorBusy(true)
+    try {
+      const status = await (cleanup ? removeLegacyHooks() : getCodexMonitorStatus())
+      if (status) setMonitorStatus(status)
+      if (cleanup && status && !status.legacyHooks && !status.error) {
+        showToast(language === 'zh' ? '已清理旧版 Atlas Hook' : 'Legacy Atlas hooks removed')
+      } else if (!status) {
+        showToast(language === 'zh' ? '无法更新监控状态' : 'Could not update monitor status')
+      }
+    } finally {
+      setMonitorBusy(false)
     }
   }
   const repairComputerUseService = async () => {
@@ -2106,7 +2107,9 @@ function RuntimeView({ language, codexVersion, setCodexVersion, codexProvider, c
       showToast(language === 'zh' ? '无法运行 Computer Use 本机修复' : 'Could not run the Computer Use local repair')
     }
   }
-  const hookReady = hookStatus?.configured && hookStatus.enabled
+  const lastScan = monitorStatus?.lastScanMs || 0
+  const scanDelayed = lastScan > 0 && Date.now() - lastScan > 15_000
+  const monitorLabel = monitorStatus?.connected ? 'monitorConnected' : lastScan ? 'localOnly' : 'startingMonitor'
   const persistDefaults = (model: string, permission: string, reasoning: string, announce: boolean): Promise<boolean> => {
     const normalizedModel = model.trim()
     if (!normalizedModel) {
@@ -2413,9 +2416,17 @@ function RuntimeView({ language, codexVersion, setCodexVersion, codexProvider, c
         </div>
       </section>
       <section className="settings-panel hook-panel">
-        <div className="panel-head"><div><h3>{tr(language, 'codexStatusHook')}</h3><span className="panel-subtitle">{tr(language, 'officialEvents')}</span></div><RadioTower size={17} className="teal-icon" /></div>
-        <div className="hook-status-line"><span className={`health-light ${hookReady ? (hookStatus?.connected ? 'green' : 'yellow') : 'yellow'}`} /><div><strong>{hookReady ? (hookStatus?.connected ? tr(language, 'connected') : tr(language, 'configuredWaiting')) : tr(language, 'notConfigured')}</strong><small>{hookStatus?.sessionCount || 0} {tr(language, 'sessionEvents')}{hookStatus?.error ? ` · ${hookStatus.error}` : ''}</small></div><button className="icon-button tiny" aria-label={tr(language, 'refreshHook')} title={tr(language, 'refreshHook')} onClick={() => void refreshHookStatus()}><RefreshCw size={13} /></button></div>
-        <button className="secondary-button version-help" onClick={() => void installHook()}>{hookReady ? <RefreshCw size={14} /> : <PlugZap size={14} />}{hookReady ? tr(language, 'repairHook') : tr(language, 'installHook')}</button>
+        <div className="panel-head"><div><h3>{tr(language, 'monitorTitle')}</h3><span className="panel-subtitle">{tr(language, 'monitorDetail')}</span></div><RadioTower size={17} className="teal-icon" /></div>
+        <div className="hook-status-line" aria-live="polite">
+          <span className={`health-light ${lastScan && !scanDelayed ? 'green' : 'yellow'}`} />
+          <div>
+            <strong>{tr(language, monitorLabel)}</strong>
+            {lastScan > 0 && <small>{scanDelayed ? tr(language, 'monitorStale') : `${tr(language, 'runningNow')} ${monitorStatus?.runningCount ?? 0}`} · {new Date(lastScan).toLocaleTimeString(language === 'zh' ? 'zh-CN' : 'en-US')}</small>}
+          </div>
+          <button className="icon-button tiny" disabled={monitorBusy} aria-label={tr(language, 'refreshMonitor')} title={tr(language, 'refreshMonitor')} onClick={() => void refreshMonitor()}><RefreshCw size={16} /></button>
+        </div>
+        {monitorStatus?.error && <p role="alert">{monitorStatus.error}</p>}
+        {monitorStatus?.legacyHooks && <button className="secondary-button version-help" disabled={monitorBusy} onClick={() => void refreshMonitor(true)}>{tr(language, 'cleanupHooks')}</button>}
       </section>
       <section className={`settings-panel computer-use-panel ${computerUseStatus?.verified ? 'is-ready' : 'has-warning'}`}>
         <div className="panel-head"><div><h3>Computer Use / Sky</h3><span className="panel-subtitle">{language === 'zh' ? '模型请求继续使用当前中转站；桌面控制只走本机 Trusted RPC' : 'Model requests keep using the active relay; desktop control stays on local Trusted RPC'}</span></div><Monitor size={17} className="teal-icon" /></div>

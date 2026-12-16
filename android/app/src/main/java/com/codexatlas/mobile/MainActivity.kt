@@ -1500,7 +1500,6 @@ private fun AtlasMobileApp(initialPairing: String, initialSessionId: String = ""
         }
     }
 
-    // Continuous voice mode uses the Paseo-style ordered dictation protocol.
     // If the bridge is unavailable, the final transcript falls back to the
     // durable message outbox instead of being dropped.
     LaunchedEffect(Unit) {

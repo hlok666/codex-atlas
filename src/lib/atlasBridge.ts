@@ -125,15 +125,11 @@ export type RunningCodexSession = {
   foreground: boolean
 }
 
-export type CodexHookStatus = {
-  hooksPath: string
-  configPath: string
-  statePath: string
-  configured: boolean
-  enabled: boolean
+export type CodexMonitorStatus = {
   connected: boolean
-  lastEventAtMs: number
-  sessionCount: number
+  lastScanMs: number
+  runningCount: number
+  legacyHooks: boolean
   error?: string
 }
 
@@ -228,13 +224,6 @@ export type VoiceServiceProgress = {
   totalBytes?: number
   startedAtMs: number
   finishedAtMs?: number | null
-}
-
-export type PaseoImportSummary = {
-  total: number
-  imported: number
-  failed: number
-  errors: string[]
 }
 
 export type MobileBridgeConfig = {
@@ -474,12 +463,12 @@ export async function listRunningCodexSessions(): Promise<RunningCodexSession[] 
   return invokeDesktop<RunningCodexSession[]>('list_running_codex_sessions')
 }
 
-export async function getCodexHookStatus(): Promise<CodexHookStatus | null> {
-  return invokeDesktop<CodexHookStatus>('get_codex_hook_status')
+export async function getCodexMonitorStatus(): Promise<CodexMonitorStatus | null> {
+  return invokeDesktop<CodexMonitorStatus>('get_codex_monitor_status')
 }
 
-export async function installCodexHook(): Promise<CodexHookStatus | null> {
-  return invokeDesktop<CodexHookStatus>('install_codex_hook')
+export async function removeLegacyHooks(): Promise<CodexMonitorStatus | null> {
+  return invokeDesktop<CodexMonitorStatus>('remove_legacy_hooks')
 }
 
 export async function getComputerUseStatus(): Promise<ComputerUseStatus | null> {
@@ -569,16 +558,6 @@ export async function getCcSwitchProviderBalances(): Promise<CcSwitchProviderBal
   return invokeDesktop<CcSwitchProviderBalance[]>('get_cc_switch_provider_balances')
 }
 
-/** Matches Paseo's daemon importAgent contract for a single Codex handle. */
-export async function importPaseoSession(sessionId: string, cwd: string): Promise<unknown | null> {
-  return invokeDesktop('paseo_import_agent', { provider: 'codex', sessionId, cwd })
-}
-
-export async function launchPaseo(executablePath: string): Promise<boolean> {
-  const result = await invokeDesktop<boolean>('launch_paseo', { executablePath })
-  return result ?? false
-}
-
 /** Opens a trusted public URL in the user's default browser. */
 export async function openExternalUrl(url: string): Promise<boolean> {
   const normalized = url.trim()
@@ -595,10 +574,6 @@ export async function openWorkspace(path: string): Promise<boolean> {
   const normalized = path.trim()
   if (!normalized) return false
   return (await invokeDesktop<boolean>('open_workspace', { path: normalized })) ?? false
-}
-
-export async function importAllPaseoSessions(): Promise<PaseoImportSummary | null> {
-  return invokeDesktop<PaseoImportSummary>('paseo_import_all_codex_sessions')
 }
 
 export async function getCodexInfo(): Promise<{ installed: boolean; version: string; executable: string; model?: string; modelProvider?: string; providerName?: string; reasoningEffort?: string; permission?: string; activeThreadsApplied?: number; activeTurnsApplied?: number; activeApplyError?: string } | null> {

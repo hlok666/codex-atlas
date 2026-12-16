@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "codex-atlas"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "dirs",
  "keyring",
@@ -581,6 +581,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-notification",
  "tiny_http",
+ "toml_edit 0.25.13+spec-1.1.0",
  "tungstenite",
  "url",
  "walkdir",
@@ -4596,6 +4597,7 @@ dependencies = [
  "indexmap 2.14.0",
  "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.4",
 ]
 

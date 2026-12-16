@@ -6,7 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -68,6 +68,7 @@ pub struct AppState {
     recovery_max_attempts: Arc<Mutex<Option<u8>>>,
     runtime_cache: Arc<Mutex<RuntimeSessionCache>>,
     app_server: Arc<Mutex<Option<AppServerHandle>>>,
+    monitor_scan: Arc<Mutex<(i64, usize)>>,
 }
 
 impl Default for AppState {
@@ -78,12 +79,14 @@ impl Default for AppState {
             recovery_max_attempts: Arc::new(Mutex::new(Some(3))),
             runtime_cache: Arc::new(Mutex::new(RuntimeSessionCache::default())),
             app_server: Arc::new(Mutex::new(None)),
+            monitor_scan: Default::default(),
         }
     }
 }
 
 #[derive(Clone)]
 struct AppServerHandle {
+    connected: Arc<AtomicBool>,
     tx: std::sync::mpsc::Sender<AppServerCommand>,
     active_turns: Arc<Mutex<HashMap<String, String>>>,
     /// Threads observed on the long-lived app-server connection. A thread can
@@ -573,7 +576,6 @@ struct HookObservation {
     session_id: String,
     event_name: String,
     state: String,
-    cwd: Option<String>,
     updated_at_ms: i64,
     requires_attention: bool,
     explicit_timestamp: bool,
@@ -582,16 +584,12 @@ struct HookObservation {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CodexHookStatus {
-    pub hooks_path: String,
-    pub config_path: String,
-    pub state_path: String,
-    pub configured: bool,
-    pub enabled: bool,
-    pub connected: bool,
-    pub last_event_at_ms: i64,
-    pub session_count: usize,
-    pub error: Option<String>,
+struct CodexMonitorStatus {
+    connected: bool,
+    last_scan_ms: i64,
+    running_count: usize,
+    legacy_hooks: bool,
+    error: Option<String>,
 }
 
 /// Local Computer Use diagnostics. The model request may use a relay, but
@@ -623,15 +621,6 @@ pub struct ComputerUseStatus {
     pub checked_at_ms: i64,
     pub diagnostic: String,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PaseoImportSummary {
-    pub total: usize,
-    pub imported: usize,
-    pub failed: usize,
-    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3948,14 +3937,6 @@ fn handle_mobile_bridge_request(mut request: tiny_http::Request, app_state: AppS
         ));
         return;
     }
-    if url == "/v1/paseo/import-all" {
-        let response = match paseo_import_all_codex_sessions_sync() {
-            Ok(summary) => bridge_json_response(&summary, 200),
-            Err(error) => bridge_json_response(&serde_json::json!({"error": error}), 422),
-        };
-        let _ = request.respond(response);
-        return;
-    }
     let mut body = String::new();
     let _ = request.as_reader().read_to_string(&mut body);
     if url == "/v1/runtime/defaults" {
@@ -6232,15 +6213,7 @@ fn hook_state_paths() -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os("CODEX_TRAFFIC_LIGHT_STATE_PATH") {
         paths.push(PathBuf::from(path));
     }
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        paths.push(
-            PathBuf::from(local_app_data)
-                .join("CodexTrafficLight")
-                .join("state.json"),
-        );
-    }
-    paths.push(codex_home().join("atlas-hook-state.json"));
-    paths.push(codex_home().join("atlas-hook-events.jsonl"));
+    // Only explicitly configured external status feeds remain opt-in.
     paths.sort();
     paths.dedup();
     paths
@@ -6561,16 +6534,6 @@ fn parse_hook_state_file(path: &Path) -> Vec<HookObservation> {
             return;
         }
         let event_name = hook_event_name(value, payload);
-        let cwd = object
-            .and_then(|map| {
-                map.get("workspace")
-                    .or_else(|| map.get("cwd"))
-                    .or_else(|| map.get("workspace_root"))
-                    .or_else(|| map.get("workspaceRoot"))
-                    .and_then(Value::as_str)
-            })
-            .map(|value| normalize_path(value.to_string()))
-            .filter(|value| !value.trim().is_empty());
         let timestamp_value = object
             .and_then(hook_timestamp_value)
             .or_else(|| value.as_object().and_then(hook_timestamp_value));
@@ -6586,7 +6549,6 @@ fn parse_hook_state_file(path: &Path) -> Vec<HookObservation> {
             session_id: id,
             event_name,
             state: state.to_string(),
-            cwd,
             updated_at_ms,
             requires_attention,
             explicit_timestamp,
@@ -6634,10 +6596,6 @@ fn load_hook_observations() -> Vec<HookObservation> {
             .then(right.updated_at_ms.cmp(&left.updated_at_ms))
     });
     records
-}
-
-fn codex_hooks_path() -> PathBuf {
-    codex_home().join("hooks.json")
 }
 
 fn codex_config_path() -> PathBuf {
@@ -7309,78 +7267,6 @@ fn start_mobile_tunnel_with_retry(settings: MobileBridgeSettings) {
     }
 }
 
-fn clamp_session_end_hook_timeouts_in_value(root: &mut Value) -> bool {
-    let mut changed = false;
-    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return false;
-    };
-    let session_end_key = hooks
-        .keys()
-        .find(|key| key.eq_ignore_ascii_case("SessionEnd"))
-        .cloned();
-    if let Some(session_end_key) = session_end_key {
-        let Some(entries) = hooks
-            .get_mut(&session_end_key)
-            .and_then(Value::as_array_mut)
-        else {
-            return false;
-        };
-        for entry in entries {
-            let Some(handlers) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
-                continue;
-            };
-            for handler in handlers {
-                let Some(timeout) = handler.get_mut("timeout") else {
-                    continue;
-                };
-                let Some(value) = timeout.as_u64() else {
-                    continue;
-                };
-                if value > 3 {
-                    *timeout = Value::from(3u64);
-                    changed = true;
-                }
-            }
-        }
-    }
-    changed
-}
-
-/// Repair Codex's JSON hook configuration on startup without touching hooks
-/// owned by other tools. SessionEnd is the most latency-sensitive lifecycle
-/// event, so Codex Atlas keeps every handler within the three-second budget.
-fn clamp_session_end_hook_timeouts() -> Result<bool, String> {
-    let hooks_path = codex_hooks_path();
-    if !hooks_path.exists() {
-        return Ok(false);
-    }
-    let text = fs::read_to_string(&hooks_path)
-        .map_err(|error| format!("read {}: {error}", hooks_path.display()))?;
-    let mut root = serde_json::from_str::<Value>(&text)
-        .map_err(|error| format!("parse {}: {error}", hooks_path.display()))?;
-    let changed = clamp_session_end_hook_timeouts_in_value(&mut root);
-    if changed {
-        let _ = backup_file(&hooks_path)?;
-        let serialized = serde_json::to_string_pretty(&root)
-            .map_err(|error| format!("serialize hooks.json: {error}"))?;
-        write_text_atomically(&hooks_path, &format!("{serialized}\n"))?;
-    }
-    Ok(changed)
-}
-
-fn atlas_hook_events_path() -> PathBuf {
-    codex_home().join("atlas-hook-events.jsonl")
-}
-
-fn value_contains_text(value: &Value, needle: &str) -> bool {
-    match value {
-        Value::String(text) => text.to_ascii_lowercase().contains(needle),
-        Value::Array(items) => items.iter().any(|item| value_contains_text(item, needle)),
-        Value::Object(map) => map.values().any(|item| value_contains_text(item, needle)),
-        _ => false,
-    }
-}
-
 fn parse_toml_bool(value: &str) -> Option<bool> {
     match value
         .split('#')
@@ -7394,99 +7280,6 @@ fn parse_toml_bool(value: &str) -> Option<bool> {
         "false" => Some(false),
         _ => None,
     }
-}
-
-fn toml_header_name(line: &str) -> Option<String> {
-    let header = line.split('#').next()?.trim();
-    if header.starts_with('[') && header.ends_with(']') {
-        Some(
-            header
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .to_ascii_lowercase(),
-        )
-    } else {
-        None
-    }
-}
-
-fn config_hooks_enabled(config: &str) -> bool {
-    let mut in_features = false;
-    let mut canonical = None;
-    let mut deprecated = None;
-    for line in config.lines() {
-        let trimmed = line.trim();
-        if let Some(header) = toml_header_name(trimmed) {
-            in_features = header == "features";
-            continue;
-        }
-        if in_features {
-            let Some((key, value)) = trimmed.split_once('=') else {
-                continue;
-            };
-            match key.trim() {
-                "hooks" => canonical = parse_toml_bool(value),
-                "codex_hooks" => deprecated = parse_toml_bool(value),
-                _ => {}
-            }
-        }
-    }
-    canonical.or(deprecated).unwrap_or(true)
-}
-
-fn config_has_inline_hooks(config: &str) -> bool {
-    config.lines().any(|line| {
-        let Some(header) = toml_header_name(line.trim()) else {
-            return false;
-        };
-        header == "hooks" || header.starts_with("hooks.")
-    })
-}
-
-fn enable_codex_hooks_in_config(config: &str) -> String {
-    let mut output = String::new();
-    let mut in_features = false;
-    let mut features_found = false;
-    let mut feature_written = false;
-    let mut had_lines = false;
-    for line in config.lines() {
-        had_lines = true;
-        let trimmed = line.trim();
-        if let Some(header) = toml_header_name(trimmed) {
-            if in_features && !feature_written {
-                output.push_str("hooks = true\n");
-                feature_written = true;
-            }
-            in_features = header == "features";
-            if in_features {
-                features_found = true;
-            }
-        }
-        if in_features {
-            if let Some((key, _)) = trimmed.split_once('=') {
-                if matches!(key.trim(), "hooks" | "codex_hooks") {
-                    if !feature_written {
-                        output.push_str("hooks = true\n");
-                        feature_written = true;
-                    }
-                    continue;
-                }
-            }
-        }
-        output.push_str(line);
-        output.push('\n');
-    }
-    if in_features && !feature_written {
-        output.push_str("hooks = true\n");
-    }
-    if !features_found {
-        if had_lines && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str("\n[features]\nhooks = true\n");
-    }
-    output
 }
 
 fn backup_file(path: &Path) -> Result<Option<PathBuf>, String> {
@@ -7526,9 +7319,6 @@ fn write_text_atomically(path: &Path, contents: &str) -> Result<(), String> {
                 .map_err(|error| format!("set hook permissions: {error}"))?;
         }
     }
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| format!("replace {}: {error}", path.display()))?;
-    }
     fs::rename(&temporary, path).map_err(|error| format!("install {}: {error}", path.display()))
 }
 
@@ -7542,574 +7332,192 @@ fn powershell_single_quote(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-/// Record a Codex hook event without starting a shell. Hook commands run once
-/// for every prompt/tool event, so using PowerShell here makes the desktop
-/// process flash a console and adds substantial startup overhead. The native
-/// helper keeps the same JSONL contract while remaining invisible on Windows.
-pub fn record_codex_hook_event() -> Result<(), String> {
-    let mut input = String::new();
-    std::io::stdin()
-        .read_to_string(&mut input)
-        .map_err(|error| format!("read Codex hook input: {error}"))?;
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-
-    let line = match serde_json::from_str::<Value>(trimmed) {
-        Ok(mut event) => {
-            if let Some(object) = event.as_object_mut() {
-                object.insert(
-                    "atlas_observed_at_ms".to_string(),
-                    Value::Number(serde_json::Number::from(now_ms())),
-                );
-            }
-            serde_json::to_string(&event).unwrap_or_else(|_| trimmed.to_string())
-        }
-        Err(_) => trimmed.to_string(),
+// Recognize the executable and script names shipped by Atlas. A matcher,
+// comment or unrelated command mentioning "atlas-hook" is not an owner marker.
+fn is_atlas_command(command: &str) -> bool {
+    let command = command.trim().to_ascii_lowercase();
+    let basename = |s: &str| {
+        s.trim_matches(['"', '\''])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_string()
     };
-
-    let path = atlas_hook_events_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("create hook state directory: {error}"))?;
+    if let Some(exe) = command.strip_suffix(" --hook atlas-hook") {
+        return matches!(
+            basename(exe).as_str(),
+            "codex-atlas" | "codex-atlas.exe" | "codex atlas.exe" | "codex atlas"
+        );
     }
-    // Keep the event stream bounded. Runtime reads only the tail, and a stale
-    // multi-hundred-megabyte file should never make the app progressively
-    // slower over time.
-    const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    if fs::metadata(&path)
-        .map(|metadata| metadata.len() > MAX_BYTES)
-        .unwrap_or(false)
-    {
-        let rotated = path.with_extension("jsonl.1");
-        let _ = fs::remove_file(&rotated);
-        let _ = fs::rename(&path, rotated);
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|error| format!("open hook state: {error}"))?;
-    file.write_all(line.as_bytes())
-        .and_then(|_| file.write_all(b"\n"))
-        .map_err(|error| format!("write hook state: {error}"))?;
-    Ok(())
-}
-
-fn atlas_hook_command() -> String {
-    let executable = std::env::current_exe()
-        .ok()
-        .filter(|path| path.exists())
-        .unwrap_or_else(|| PathBuf::from("codex-atlas"));
-    // `atlas-hook` is retained as a marker so existing-config detection can
-    // recognize and update hooks installed by older Atlas releases.
-    format!(
-        "\"{}\" --hook atlas-hook",
-        executable.to_string_lossy().replace('"', "\\\"")
+    let script = command
+        .rsplit_once(" -file ")
+        .map(|(_, s)| s)
+        .or_else(|| command.strip_prefix("sh "))
+        .or_else(|| command.strip_prefix("bash "))
+        .unwrap_or(&command);
+    matches!(
+        basename(script).as_str(),
+        "atlas-hook.cmd" | "atlas-hook.ps1" | "atlas-hook.sh"
     )
-}
-
-#[cfg(target_os = "windows")]
-fn atlas_hook_assets() -> (Vec<(PathBuf, String)>, String, PathBuf) {
-    let path = codex_home().join("atlas-hook.ps1");
-    let wrapper_path = codex_home().join("atlas-hook.cmd");
-    let paseo_wrapper_path = codex_home().join("atlas-paseo-hook.cmd");
-    let state_path = powershell_single_quote(&atlas_hook_events_path().to_string_lossy());
-    let script = format!(
-        "# Codex Atlas hook bridge\n$ErrorActionPreference = 'Stop'\ntry {{\n  $statePath = '{state_path}'\n  $parent = Split-Path -Parent $statePath\n  if ($parent) {{ New-Item -ItemType Directory -Force -Path $parent | Out-Null }}\n  $raw = [Console]::In.ReadToEnd()\n  if (-not [string]::IsNullOrWhiteSpace($raw)) {{\n    try {{\n      $event = $raw | ConvertFrom-Json\n      $event | Add-Member -NotePropertyName atlas_observed_at_ms -NotePropertyValue ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) -Force\n      $raw = $event | ConvertTo-Json -Compress -Depth 40\n    }} catch {{ $raw = $raw.Trim() }}\n    $encoding = New-Object System.Text.UTF8Encoding($false)\n    $mutex = New-Object System.Threading.Mutex($false, 'Local\\CodexAtlasHookEvents')\n    $locked = $false\n    try {{\n      try {{ $locked = $mutex.WaitOne(2000) }} catch {{ $locked = $false }}\n      if ($locked) {{ [System.IO.File]::AppendAllText($statePath, $raw + [Environment]::NewLine, $encoding) }}\n    }} finally {{\n      if ($locked) {{ try {{ $mutex.ReleaseMutex() }} catch {{}} }}\n      if ($null -ne $mutex) {{ $mutex.Dispose() }}\n    }}\n  }}\n}} catch {{ }}\nexit 0\n"
-    );
-    let wrapper = format!(
-        "@echo off\r\npowershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\nexit /b 0\r\n",
-        path.to_string_lossy()
-    );
-    let paseo_wrapper = "@echo off\r\nsetlocal EnableExtensions\r\nif not defined PASEO_TERMINAL_ID (echo {}& exit /b 0)\r\nset \"ATLAS_PASEO_EVENT=%~1\"\r\nset \"ATLAS_PASEO_OUTPUT=%TEMP%\\codex-atlas-paseo-%RANDOM%-%RANDOM%.tmp\"\r\nif defined PASEO_HOOK_CLI (\r\n  call \"%PASEO_HOOK_CLI%\" hooks codex \"%ATLAS_PASEO_EVENT%\" >\"%ATLAS_PASEO_OUTPUT%\" 2>nul\r\n) else (\r\n  call paseo hooks codex \"%ATLAS_PASEO_EVENT%\" >\"%ATLAS_PASEO_OUTPUT%\" 2>nul\r\n)\r\nset \"ATLAS_PASEO_EXIT=%ERRORLEVEL%\"\r\nif \"%ATLAS_PASEO_EXIT%\"==\"0\" (\r\n  if exist \"%ATLAS_PASEO_OUTPUT%\" type \"%ATLAS_PASEO_OUTPUT%\"\r\n) else (\r\n  echo {}\r\n)\r\nif exist \"%ATLAS_PASEO_OUTPUT%\" del /q \"%ATLAS_PASEO_OUTPUT%\" >nul 2>&1\r\nexit /b 0\r\n".to_string();
-    let command = atlas_hook_command();
-    (
-        vec![
-            (path, script),
-            (wrapper_path, wrapper),
-            (paseo_wrapper_path.clone(), paseo_wrapper),
-        ],
-        command,
-        paseo_wrapper_path,
-    )
-}
-
-#[cfg(not(target_os = "windows"))]
-fn atlas_hook_assets() -> (Vec<(PathBuf, String)>, String, PathBuf) {
-    let path = codex_home().join("atlas-hook.sh");
-    let paseo_wrapper_path = codex_home().join("atlas-paseo-hook.sh");
-    let state_path = shell_single_quote(&atlas_hook_events_path().to_string_lossy());
-    let script = format!(
-        "#!/bin/sh\nstate_path='{state_path}'\nmkdir -p \"$(dirname \"$state_path\")\"\nraw=$(cat)\nobserved_at=$(date +%s)\nif [ -n \"$raw\" ]; then printf '{{\"atlas_observed_at_ms\":%s,\"payload\":%s}}\\n' \"$observed_at\" \"$raw\" >> \"$state_path\"; fi\nexit 0\n"
-    );
-    let paseo_wrapper = "#!/bin/sh\nevent=$1\nif [ -z \"$PASEO_TERMINAL_ID\" ]; then printf '{}\\n'; exit 0; fi\nout=${TMPDIR:-/tmp}/codex-atlas-paseo-$$\ncli=${PASEO_HOOK_CLI:-paseo}\nif \"$cli\" hooks codex \"$event\" >\"$out\" 2>/dev/null; then cat \"$out\"; else printf '{}\\n'; fi\nrm -f \"$out\"\nexit 0\n".to_string();
-    let command = format!("sh '{}'", shell_single_quote(&path.to_string_lossy()));
-    (
-        vec![(path, script), (paseo_wrapper_path.clone(), paseo_wrapper)],
-        command,
-        paseo_wrapper_path,
-    )
-}
-
-const ATLAS_HOOK_EVENTS: [&str; 8] = [
-    "SessionStart",
-    "UserPromptSubmit",
-    "PreToolUse",
-    "PostToolUse",
-    "PermissionRequest",
-    "Stop",
-    "SubagentStop",
-    "SessionEnd",
-];
-
-fn add_atlas_hooks(root: &mut Value, command: &str) -> Result<bool, String> {
-    let object = root
-        .as_object_mut()
-        .ok_or_else(|| "Codex hooks.json must contain a JSON object".to_string())?;
-    let hooks_value = object
-        .entry("hooks".to_string())
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    let hooks = hooks_value
-        .as_object_mut()
-        .ok_or_else(|| "Codex hooks.json `hooks` must be an object".to_string())?;
-    let mut changed = false;
-    for event_name in ATLAS_HOOK_EVENTS {
-        let entries_value = hooks
-            .entry(event_name.to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        let entries = entries_value
-            .as_array_mut()
-            .ok_or_else(|| format!("Codex hooks `{event_name}` must be an array"))?;
-        let mut existing = false;
-        for entry in entries.iter_mut() {
-            if !value_contains_text(entry, "atlas-hook") {
-                continue;
-            }
-            existing = true;
-            let Some(handlers) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
-                continue;
-            };
-            for handler in handlers {
-                if !value_contains_text(handler, "atlas-hook") {
-                    continue;
-                }
-                let Some(handler) = handler.as_object_mut() else {
-                    continue;
-                };
-                if handler.get("command").and_then(Value::as_str) != Some(command) {
-                    handler.insert("command".to_string(), Value::String(command.to_string()));
-                    changed = true;
-                }
-                #[cfg(target_os = "windows")]
-                if handler.get("commandWindows").and_then(Value::as_str) != Some(command) {
-                    handler.insert(
-                        "commandWindows".to_string(),
-                        Value::String(command.to_string()),
-                    );
-                    changed = true;
-                }
-            }
-        }
-        if existing {
-            continue;
-        }
-        let timeout = if event_name == "SessionEnd" { 3 } else { 5 };
-        let mut handler = serde_json::json!({
-            "hooks": [{
-                "type": "command",
-                "command": command,
-                "timeout": timeout
-            }]
-        });
-        #[cfg(target_os = "windows")]
-        if let Some(map) = handler
-            .get_mut("hooks")
-            .and_then(Value::as_array_mut)
-            .and_then(|hooks| hooks.first_mut())
-            .and_then(|hook| hook.as_object_mut())
-        {
-            map.insert(
-                "commandWindows".to_string(),
-                Value::String(command.to_string()),
-            );
-        }
-        entries.push(handler);
-        changed = true;
-    }
-    Ok(changed)
-}
-
-fn harden_paseo_hooks(root: &mut Value, wrapper_path: &Path) -> bool {
-    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return false;
-    };
-    let mut changed = false;
-    for (event_name, entries) in hooks {
-        let Some(entries) = entries.as_array_mut() else {
-            continue;
-        };
-        for entry in entries {
-            let Some(handlers) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
-                continue;
-            };
-            for handler in handlers {
-                let is_paseo = (value_contains_text(handler, "paseo")
-                    && value_contains_text(handler, "hooks codex"))
-                    || value_contains_text(handler, "atlas-paseo-hook");
-                if !is_paseo {
-                    continue;
-                }
-                let Some(handler) = handler.as_object_mut() else {
-                    continue;
-                };
-                #[cfg(target_os = "windows")]
-                let (key, command) = (
-                    "commandWindows",
-                    format!(
-                        "call \"{}\" \"{}\"",
-                        wrapper_path.to_string_lossy().replace('"', "\\\""),
-                        event_name
-                    ),
-                );
-                #[cfg(not(target_os = "windows"))]
-                let (key, command) = (
-                    "command",
-                    format!(
-                        "sh '{}' '{}'",
-                        shell_single_quote(&wrapper_path.to_string_lossy()),
-                        shell_single_quote(event_name)
-                    ),
-                );
-                if handler.get(key).and_then(Value::as_str) != Some(command.as_str()) {
-                    handler.insert(key.to_string(), Value::String(command));
-                    changed = true;
-                }
-            }
-        }
-    }
-    changed
-}
-
-fn toml_has_atlas_hook_for_event(config: &str, event_name: &str) -> bool {
-    let mut current_event = None::<String>;
-    for line in config.lines() {
-        let trimmed = line.trim();
-        let header_line = trimmed.split('#').next().unwrap_or_default().trim();
-        if let Some(path) = header_line
-            .strip_prefix("[[")
-            .and_then(|value| value.strip_suffix("]]"))
-        {
-            if let Some(rest) = path.trim().strip_prefix("hooks.") {
-                if !rest.contains('.') {
-                    current_event = Some(rest.to_string());
-                }
-            } else {
-                current_event = None;
-            }
-        } else if toml_header_name(trimmed).is_some() {
-            current_event = None;
-        }
-        if current_event
-            .as_deref()
-            .map(|current| current.eq_ignore_ascii_case(event_name))
-            .unwrap_or(false)
-            && trimmed.to_ascii_lowercase().contains("atlas-hook")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn config_has_all_atlas_hooks(config: &str) -> bool {
-    ATLAS_HOOK_EVENTS
-        .iter()
-        .all(|event| toml_has_atlas_hook_for_event(config, event))
-}
-
-fn json_has_all_atlas_hooks(root: &Value) -> bool {
-    let Some(hooks) = root.get("hooks").and_then(Value::as_object) else {
-        return false;
-    };
-    ATLAS_HOOK_EVENTS.iter().all(|event| {
-        hooks
-            .get(*event)
-            .and_then(Value::as_array)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .any(|entry| value_contains_text(entry, "atlas-hook"))
-            })
-            .unwrap_or(false)
-    })
-}
-
-fn add_atlas_toml_hooks(config: &str, command: &str) -> Result<String, String> {
-    let command = serde_json::to_string(command)
-        .map_err(|error| format!("serialize hook command: {error}"))?;
-    let mut output = config.to_string();
-    for event_name in ATLAS_HOOK_EVENTS {
-        if toml_has_atlas_hook_for_event(&output, event_name) {
-            continue;
-        }
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        let timeout = if event_name == "SessionEnd" { 3 } else { 5 };
-        output.push_str(&format!(
-            "\n[[hooks.{event_name}]]\n\n[[hooks.{event_name}.hooks]]\ntype = \"command\"\ncommand = {command}\ntimeout = {timeout}\n"
-        ));
-    }
-    Ok(output)
 }
 
 fn remove_atlas_hooks(root: &mut Value) -> bool {
-    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+    let Some(events) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
         return false;
     };
     let mut changed = false;
-    for entries in hooks.values_mut() {
-        let Some(entries) = entries.as_array_mut() else {
-            continue;
-        };
-        let mut kept_entries = Vec::with_capacity(entries.len());
-        for mut entry in entries.drain(..) {
-            if !value_contains_text(&entry, "atlas-hook") {
-                kept_entries.push(entry);
-                continue;
+    let owned = |handler: &Value| {
+        ["command", "commandWindows"]
+            .iter()
+            .filter_map(|key| handler.get(key)?.as_str())
+            .any(is_atlas_command)
+    };
+    for groups in events.values_mut().filter_map(Value::as_array_mut) {
+        groups.retain_mut(|group| {
+            if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                let before = handlers.len();
+                handlers.retain(|h| !owned(h));
+                changed |= handlers.len() != before;
+                before == 0 || !handlers.is_empty()
+            } else {
+                let remove = owned(group);
+                changed |= remove;
+                !remove
             }
-            if let Some(handlers) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
-                handlers.retain(|handler| !value_contains_text(handler, "atlas-hook"));
-                if !handlers.is_empty() {
-                    kept_entries.push(entry);
-                }
-            }
-            changed = true;
-        }
-        *entries = kept_entries;
+        });
     }
     changed
 }
 
-fn remove_atlas_toml_hooks(config: &str) -> String {
-    let mut output = String::new();
-    let mut block = Vec::<String>::new();
-    let flush = |output: &mut String, block: &mut Vec<String>| {
-        if !block
+fn remove_atlas_toml_hooks(config: &str) -> Result<Option<String>, String> {
+    if !config.to_ascii_lowercase().contains("atlas-hook") {
+        return Ok(None);
+    }
+    let mut doc = config
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| "Cannot parse config.toml".to_string())?;
+    let Some(events) = doc.get_mut("hooks").and_then(toml_edit::Item::as_table_mut) else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    let owned = |handler: &toml_edit::Table| {
+        ["command", "commandWindows"]
             .iter()
-            .any(|line| line.to_ascii_lowercase().contains("atlas-hook"))
-        {
-            output.push_str(&block.concat());
-        }
-        block.clear();
+            .filter_map(|key| handler.get(key)?.as_str())
+            .any(is_atlas_command)
     };
-    for line in config.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("[[hooks.") && !block.is_empty() {
-            flush(&mut output, &mut block);
-        }
-        block.push(line.to_string());
-    }
-    if !block.is_empty() {
-        flush(&mut output, &mut block);
-    }
-    output
-}
-
-pub fn remove_codex_hook_now() -> Result<CodexHookStatus, String> {
-    let hooks_path = codex_hooks_path();
-    if hooks_path.exists() {
-        let text = fs::read_to_string(&hooks_path)
-            .map_err(|error| format!("read {}: {error}", hooks_path.display()))?;
-        if let Ok(mut root) = serde_json::from_str::<Value>(&text) {
-            if remove_atlas_hooks(&mut root) {
-                let _ = backup_file(&hooks_path)?;
-                let serialized = serde_json::to_string_pretty(&root)
-                    .map_err(|error| format!("serialize hooks.json: {error}"))?;
-                write_text_atomically(&hooks_path, &format!("{serialized}\n"))?;
-            }
-        }
-    }
-    let config_path = codex_config_path();
-    if config_path.exists() {
-        let config = fs::read_to_string(&config_path)
-            .map_err(|error| format!("read {}: {error}", config_path.display()))?;
-        let updated = remove_atlas_toml_hooks(&config);
-        if updated != config {
-            let _ = backup_file(&config_path)?;
-            write_text_atomically(&config_path, &updated)?;
-        }
-    }
-    for path in [
-        codex_home().join("atlas-hook.ps1"),
-        codex_home().join("atlas-hook.cmd"),
-        codex_home().join("atlas-hook.sh"),
-    ] {
-        let _ = fs::remove_file(path);
-    }
-    Ok(codex_hook_status())
-}
-
-fn codex_hook_status() -> CodexHookStatus {
-    let hooks_path = codex_hooks_path();
-    let config_path = codex_config_path();
-    let state_path = atlas_hook_events_path();
-    let mut error = None;
-    let json_configured = match fs::read_to_string(&hooks_path) {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(value) => json_has_all_atlas_hooks(&value),
-            Err(parse_error) => {
-                error = Some(format!("hooks.json parse error: {parse_error}"));
-                false
-            }
-        },
-        Err(_) => false,
-    };
-    let config = fs::read_to_string(&config_path).unwrap_or_default();
-    let toml_configured = config_has_all_atlas_hooks(&config);
-    let configured = json_configured || toml_configured;
-    if hooks_path.exists()
-        && config_has_inline_hooks(&config)
-        && !json_configured
-        && !toml_configured
-        && error.is_none()
-    {
-        error = Some(
-            "Codex has both hooks.json and inline hooks; Atlas will keep the existing source choice"
-                .to_string(),
-        );
-    }
-    let enabled = config_hooks_enabled(&config);
-    let observations = load_hook_observations();
-    let last_event_at_ms = observations
-        .iter()
-        .map(|observation| observation.updated_at_ms)
-        .max()
-        .unwrap_or_default();
-    let session_count = observations
-        .iter()
-        .map(|observation| observation.session_id.as_str())
-        .collect::<std::collections::HashSet<_>>()
-        .len();
-    // Hooks are event-driven rather than a persistent socket connection. Once
-    // a valid event has been observed, an idle period must not be shown as a
-    // disconnect.
-    let connected = configured && enabled && last_event_at_ms > 0;
-    CodexHookStatus {
-        hooks_path: hooks_path.to_string_lossy().to_string(),
-        config_path: config_path.to_string_lossy().to_string(),
-        state_path: state_path.to_string_lossy().to_string(),
-        configured,
-        enabled,
-        connected,
-        last_event_at_ms,
-        session_count,
-        error,
-    }
-}
-
-#[tauri::command(rename_all = "camelCase")]
-fn get_codex_hook_status() -> CodexHookStatus {
-    codex_hook_status()
-}
-
-/// Installs the Atlas lifecycle bridge into the active user Codex configuration.
-///
-/// This is kept separate from the Tauri command wrapper so the packaged binary
-/// can be invoked directly with `--install-hook` before the desktop shell starts.
-pub fn install_codex_hook_now() -> Result<CodexHookStatus, String> {
-    let (assets, command, paseo_wrapper_path) = atlas_hook_assets();
-    for (path, contents) in assets {
-        write_text_atomically(&path, &contents)?;
-    }
-
-    let config_path = codex_config_path();
-    let config = fs::read_to_string(&config_path).unwrap_or_default();
-    let hooks_path = codex_hooks_path();
-    let json_has_atlas = hooks_path
-        .exists()
-        .then(|| fs::read_to_string(&hooks_path).ok())
-        .flatten()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .map(|value| value_contains_text(&value, "atlas-hook"))
-        .unwrap_or(false);
-    // Keep an already-installed Atlas source stable. If the user already uses
-    // inline TOML hooks, extend that source instead of creating hooks.json.
-    let use_inline_toml = !json_has_atlas && config_has_inline_hooks(&config);
-    let mut updated_config = if use_inline_toml {
-        add_atlas_toml_hooks(&config, &command)?
-    } else {
-        config.clone()
-    };
-
-    if !use_inline_toml {
-        let mut hooks_root = if hooks_path.exists() {
-            let text = fs::read_to_string(&hooks_path)
-                .map_err(|error| format!("read {}: {error}", hooks_path.display()))?;
-            serde_json::from_str::<Value>(&text)
-                .map_err(|error| format!("parse {}: {error}", hooks_path.display()))?
-        } else {
-            serde_json::json!({"hooks": {}})
+    // Atlas wrote [[hooks.Event]] followed by [[hooks.Event.hooks]].
+    // Never touch [hooks.state], trust records or unrelated configuration.
+    for (_, item) in events.iter_mut() {
+        let Some(groups) = item.as_array_of_tables_mut() else {
+            continue;
         };
-        let hooks_changed = add_atlas_hooks(&mut hooks_root, &command)?;
-        let paseo_changed = harden_paseo_hooks(&mut hooks_root, &paseo_wrapper_path);
-        if hooks_changed || paseo_changed {
-            if hooks_path.exists() {
-                let _ = backup_file(&hooks_path)?;
+        for index in (0..groups.len()).rev() {
+            let group = groups.get_mut(index).expect("valid hook group index");
+            let remove_group = if let Some(handlers) = group
+                .get_mut("hooks")
+                .and_then(toml_edit::Item::as_array_of_tables_mut)
+            {
+                let before = handlers.len();
+                handlers.retain(|handler| !owned(handler));
+                changed |= handlers.len() != before;
+                before > 0 && handlers.is_empty()
+            } else {
+                owned(group)
+            };
+            if remove_group {
+                groups.remove(index);
+                changed = true;
             }
-            let serialized = serde_json::to_string_pretty(&hooks_root)
-                .map_err(|error| format!("serialize hooks.json: {error}"))?;
-            write_text_atomically(&hooks_path, &format!("{serialized}\n"))?;
         }
     }
-
-    updated_config = enable_codex_hooks_in_config(&updated_config);
-    if updated_config != config {
-        if config_path.exists() {
-            let _ = backup_file(&config_path)?;
-        }
-        write_text_atomically(&config_path, &updated_config)?;
-    }
-    Ok(codex_hook_status())
+    Ok(changed.then(|| doc.to_string()))
 }
 
-#[tauri::command(rename_all = "camelCase")]
-fn install_codex_hook() -> Result<CodexHookStatus, String> {
-    // Atlas status is now sourced from app-server notifications. Removing the
-    // legacy per-tool hook prevents the 5-second PostToolUse timeout.
-    remove_codex_hook_now()
+fn legacy_hook_changes(home: &Path) -> Result<Vec<(PathBuf, String, String)>, String> {
+    let mut changes = Vec::new();
+    for name in ["hooks.json", "config.toml"] {
+        let path = home.join(name);
+        let original = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("read {name}: {err}")),
+        };
+        let replacement = if name == "hooks.json" {
+            let mut root: Value =
+                serde_json::from_str(&original).map_err(|err| format!("hooks.json: {err}"))?;
+            if !remove_atlas_hooks(&mut root) {
+                continue;
+            }
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&root).map_err(|err| err.to_string())?
+            )
+        } else {
+            let Some(text) = remove_atlas_toml_hooks(&original)? else {
+                continue;
+            };
+            text
+        };
+        changes.push((path, original, replacement));
+    }
+    Ok(changes)
+}
+
+pub fn remove_codex_hook_now() -> Result<usize, String> {
+    let changes = legacy_hook_changes(&codex_home())?;
+    for (path, original, updated) in &changes {
+        if fs::read_to_string(path).as_ref().ok() != Some(original) {
+            return Err(format!("{} changed, refresh and retry", path.display()));
+        }
+        backup_file(path)?;
+        write_text_atomically(path, updated)?;
+    }
+    Ok(changes.len())
+}
+
+#[tauri::command]
+fn get_codex_monitor_status(state: State<'_, AppState>) -> CodexMonitorStatus {
+    let changes = legacy_hook_changes(&codex_home());
+    let connected = state
+        .app_server
+        .lock()
+        .ok()
+        .and_then(|server| {
+            server
+                .as_ref()
+                .map(|handle| handle.connected.load(Ordering::Acquire))
+        })
+        .unwrap_or(false);
+    let (last_scan_ms, running_count) = state.monitor_scan.lock().map(|s| *s).unwrap_or_default();
+    CodexMonitorStatus {
+        connected,
+        last_scan_ms,
+        running_count,
+        legacy_hooks: changes.as_ref().is_ok_and(|items| !items.is_empty()),
+        error: changes.err(),
+    }
+}
+
+#[tauri::command]
+fn remove_legacy_hooks(state: State<'_, AppState>) -> Result<CodexMonitorStatus, String> {
+    remove_codex_hook_now()?;
+    Ok(get_codex_monitor_status(state))
 }
 
 fn hook_observation_for_session<'a>(
     observations: &'a [HookObservation],
     session: &SessionRecord,
-    process_running: bool,
+    _process_running: bool,
 ) -> Option<&'a HookObservation> {
-    let now = now_ms();
     observations
         .iter()
         .filter(|observation| {
-            observation.updated_at_ms > 0
-                && (process_running
-                    || now.saturating_sub(observation.updated_at_ms) <= 15 * 60 * 1000)
-        })
-        .filter(|observation| {
             observation.session_id == session.id
-                || observation
-                    .cwd
-                    .as_deref()
-                    .map(|cwd| path_is_equal(cwd, &session.cwd))
-                    .unwrap_or(false)
+                && observation.updated_at_ms > 0
+                && now_ms().saturating_sub(observation.updated_at_ms) <= 15 * 60 * 1000
         })
-        .min_by(|left, right| {
-            let left_exact = left.session_id == session.id;
-            let right_exact = right.session_id == session.id;
-            right_exact
-                .cmp(&left_exact)
-                .then_with(|| right.updated_at_ms.cmp(&left.updated_at_ms))
-        })
+        .max_by_key(|observation| observation.updated_at_ms)
 }
 
 fn hook_can_override(
@@ -8600,6 +8008,9 @@ fn spawn_runtime_monitor(app: AppHandle, state: AppState) {
             } else {
                 enrich_runtime_sessions(sessions).1
             };
+            if let Ok(mut scan) = state.monitor_scan.lock() {
+                *scan = (now_ms(), records.len());
+            }
             let signature = runtime_signature(&records);
             if !emitted_initial || signature != previous_signature {
                 let _ = app.emit("codex_runtime", &records);
@@ -8718,21 +8129,65 @@ async fn search_sessions(query: String) -> Result<Vec<SessionRecord>, String> {
     .map_err(|error| format!("session search task failed: {error}"))?
 }
 
+#[cfg(target_os = "windows")]
+fn installed_codex_at(prefix: &Path) -> Option<PathBuf> {
+    let direct = prefix.join("codex.exe");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let shim = ["codex.cmd", "codex.ps1"]
+        .into_iter()
+        .map(|file| prefix.join(file))
+        .find(|file| file.is_file())?;
+    // Resolve npm's native binary so the process tree identifies the actual
+    // terminal. Older npm releases used codex/ instead of bin/.
+    let (platform, target) = if cfg!(target_arch = "aarch64") {
+        ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("codex-win32-x64", "x86_64-pc-windows-msvc")
+    };
+    let packages = prefix.join("node_modules/@openai");
+    let cli = packages.join("codex");
+    for package in [
+        cli.join("node_modules/@openai").join(platform),
+        packages.join(platform),
+        cli,
+    ] {
+        for location in ["bin/codex.exe", "codex/codex.exe"] {
+            let binary = package.join("vendor").join(target).join(location);
+            if binary.is_file() {
+                return Some(binary);
+            }
+        }
+    }
+    Some(shim)
+}
+
+#[cfg(target_os = "windows")]
+fn installed_codex_cli() -> Option<PathBuf> {
+    let prefix = std::env::var_os("NPM_CONFIG_PREFIX").map(PathBuf::from);
+    let global = std::env::var_os("APPDATA").map(|path| PathBuf::from(path).join("npm"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    prefix
+        .into_iter()
+        .chain(global)
+        .chain(std::env::split_paths(&path))
+        .filter(|p| p.is_absolute())
+        .find_map(|p| installed_codex_at(&p))
+}
+
 fn executable_candidate(name: &str) -> Option<PathBuf> {
     let candidate = PathBuf::from(name);
-    if candidate.components().count() > 1 && candidate.exists() {
-        return Some(candidate);
-    }
-    if candidate.exists() {
+    if candidate.components().count() > 1 && candidate.is_file() {
         return Some(candidate);
     }
     #[cfg(target_os = "windows")]
     {
-        // The native Codex for Windows binary is the authoritative CLI. npm
-        // shims are retained as a fallback for older installations, but using
-        // the real binary avoids a PowerShell/npm process chain hiding the
-        // session from the runtime monitor.
         if name.eq_ignore_ascii_case("codex") {
+            if let Some(path) = installed_codex_cli() {
+                return Some(path);
+            }
+            // Desktop-only installations may not put the CLI on PATH.
             if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
                 let root = local_app_data.join("OpenAI/Codex/bin");
                 let mut candidates = Vec::<(PathBuf, SystemTime)>::new();
@@ -8859,43 +8314,6 @@ fn output_command(path_or_name: &str, args: &[String]) -> Result<std::process::O
     command
         .output()
         .map_err(|error| format!("run {path_or_name}: {error}"))
-}
-
-fn command_succeeds_with_timeout(path_or_name: &str, args: &[String], timeout: Duration) -> bool {
-    let Ok(mut command) = command_for(path_or_name, args) else {
-        return false;
-    };
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(30));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
 }
 
 fn codex_executable() -> String {
@@ -9222,6 +8640,8 @@ fn spawn_app_server_bridge(app: AppHandle) -> Option<AppServerHandle> {
     let child = command.spawn().ok()?;
     let (tx, rx) = std::sync::mpsc::channel::<AppServerCommand>();
     let active_turns = Arc::new(Mutex::new(HashMap::new()));
+    let connected_flag = Arc::new(AtomicBool::new(false));
+    let bridge_connected = connected_flag.clone();
     let known_threads = Arc::new(Mutex::new(HashSet::new()));
     let turns_for_thread = active_turns.clone();
     let known_threads_for_thread = known_threads.clone();
@@ -9283,6 +8703,18 @@ fn spawn_app_server_bridge(app: AppHandle) -> Option<AppServerHandle> {
             let _ = child.kill();
             return;
         }
+        if socket
+            .send(Message::Text(
+                serde_json::json!({"jsonrpc":"2.0","method":"initialized"})
+                    .to_string()
+                    .into(),
+            ))
+            .is_err()
+        {
+            let _ = child.kill();
+            return;
+        }
+        bridge_connected.store(true, Ordering::Release);
         request_id += 1;
         let _ = app_for_thread.emit("codex_app_server_ready", endpoint_for_thread.clone());
         loop {
@@ -9352,11 +8784,13 @@ fn spawn_app_server_bridge(app: AppHandle) -> Option<AppServerHandle> {
                 break;
             }
         }
+        bridge_connected.store(false, Ordering::Release);
         // The app-server is intentionally left alive when Atlas exits. Codex
         // TUI clients launched with `--remote` depend on it and must continue
         // running independently of the desktop controller.
     });
     Some(AppServerHandle {
+        connected: connected_flag,
         tx,
         active_turns,
         known_threads,
@@ -10927,11 +10361,10 @@ async fn set_floating_always_on_top(app: AppHandle, enabled: bool) -> Result<boo
 
 #[tauri::command(rename_all = "camelCase")]
 fn launch_external_app(executable_path: String, args: Vec<String>) -> Result<bool, String> {
-    let path = if executable_path.trim().is_empty() {
-        "paseo"
-    } else {
-        executable_path.trim()
-    };
+    let path = executable_path.trim();
+    if path.is_empty() {
+        return Err("Executable path is required".to_string());
+    }
     spawn_detached(path, &args).map(|_| true)
 }
 
@@ -11422,8 +10855,8 @@ fn atlas_voice_json_response(payload: Value, status: u16) -> Response<std::io::C
 
 /// Atlas owns this local process. It is intentionally a small HTTP/IPC
 /// boundary: model lifecycle and health are managed here, while native STT or
-/// TTS workers can be attached to the documented endpoints independently of
-/// Paseo. Binding to loopback keeps microphone/model traffic local.
+/// TTS workers can be attached to the documented endpoints.
+/// Binding to loopback keeps microphone/model traffic local.
 fn run_atlas_voice_daemon() -> Result<(), String> {
     let server = Server::http(("127.0.0.1", ATLAS_VOICE_PORT))
         .map_err(|error| format!("启动 Atlas 语音服务失败: {error}"))?;
@@ -11582,138 +11015,6 @@ async fn install_voice_service() -> Result<VoiceServiceStatus, String> {
         Some(now_ms()),
     );
     Ok(voice_service_status())
-}
-
-#[tauri::command(rename_all = "camelCase")]
-fn launch_paseo(executable_path: Option<String>) -> Result<bool, String> {
-    let path = executable_path
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| executable_candidate("paseo").map(|value| value.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "paseo".to_string());
-    if paseo_daemon_ready_with(&path) {
-        return Ok(true);
-    }
-    spawn_detached(&path, &["start".to_string()])
-        .map_err(|error| format!("Paseo 启动失败: {error}"))?;
-    // `paseo start` daemonizes, so process creation succeeding is not enough.
-    // Wait for its HTTP/CLI endpoint before reporting success to the UI.
-    for delay in [180, 320, 520, 800, 1200, 1600, 2200] {
-        thread::sleep(Duration::from_millis(delay));
-        if paseo_daemon_ready_with(&path) {
-            return Ok(true);
-        }
-    }
-    Err("Paseo 已启动进程，但本地 daemon 未在 6767 端口就绪".to_string())
-}
-
-fn paseo_daemon_ready() -> bool {
-    paseo_daemon_ready_with("paseo")
-}
-
-fn paseo_daemon_ready_with(path: &str) -> bool {
-    command_succeeds_with_timeout(
-        path,
-        &[
-            "ls".to_string(),
-            "--json".to_string(),
-            "--no-headers".to_string(),
-        ],
-        Duration::from_millis(1_200),
-    )
-}
-
-fn ensure_paseo_daemon() -> Result<(), String> {
-    if paseo_daemon_ready() {
-        return Ok(());
-    }
-    spawn_detached("paseo", &["start".to_string()])?;
-    for delay in [200, 400, 800, 1200] {
-        thread::sleep(Duration::from_millis(delay));
-        if paseo_daemon_ready() {
-            return Ok(());
-        }
-    }
-    // A stale PID file can make `paseo start` exit without replacing the old
-    // process. Restart once, then give the daemon another short readiness
-    // window before surfacing the import error.
-    let _ = spawn_detached("paseo", &["restart".to_string()]);
-    for delay in [300, 600, 1000] {
-        thread::sleep(Duration::from_millis(delay));
-        if paseo_daemon_ready() {
-            return Ok(());
-        }
-    }
-    Err("Paseo daemon did not become ready on localhost:6767".to_string())
-}
-
-fn import_paseo_agent(provider: &str, session_id: &str, cwd: &str) -> Result<bool, String> {
-    if provider != "codex" {
-        return Err(format!("unsupported Paseo provider: {provider}"));
-    }
-    let args = vec![
-        "import".to_string(),
-        "--provider".to_string(),
-        "codex".to_string(),
-        session_id.to_string(),
-        "--cwd".to_string(),
-        cwd.to_string(),
-    ];
-    let output = output_command("paseo", &args)?;
-    if output.status.success() {
-        Ok(true)
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
-}
-
-#[tauri::command(rename_all = "camelCase")]
-async fn paseo_import_agent(
-    provider: String,
-    session_id: String,
-    cwd: String,
-) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        paseo_import_agent_sync(&provider, &session_id, &cwd)
-    })
-    .await
-    .map_err(|error| format!("Paseo import task failed: {error}"))?
-}
-
-fn paseo_import_agent_sync(provider: &str, session_id: &str, cwd: &str) -> Result<bool, String> {
-    ensure_paseo_daemon()?;
-    import_paseo_agent(&provider, &session_id, &cwd)
-}
-
-#[tauri::command(rename_all = "camelCase")]
-async fn paseo_import_all_codex_sessions() -> Result<PaseoImportSummary, String> {
-    tauri::async_runtime::spawn_blocking(paseo_import_all_codex_sessions_sync)
-        .await
-        .map_err(|error| format!("Paseo bulk import task failed: {error}"))?
-}
-
-fn paseo_import_all_codex_sessions_sync() -> Result<PaseoImportSummary, String> {
-    ensure_paseo_daemon()?;
-    let sessions = list_sessions_sync()?;
-    let total = sessions.len();
-    let mut imported = 0;
-    let mut errors = Vec::new();
-    for session in sessions {
-        match import_paseo_agent("codex", &session.id, &session.cwd) {
-            Ok(true) => imported += 1,
-            Ok(false) => errors.push(format!("{}: not imported", session.id)),
-            Err(error) => {
-                if errors.len() < 8 {
-                    errors.push(format!("{}: {error}", session.id));
-                }
-            }
-        }
-    }
-    Ok(PaseoImportSummary {
-        total,
-        imported,
-        failed: total.saturating_sub(imported),
-        errors,
-    })
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -14640,11 +13941,8 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage((*state).clone())
         .setup(|app| {
-            // Runtime state comes from one persistent app-server connection;
-            // the old per-tool Atlas hook caused frequent PostToolUse timeouts.
+            // Startup is read-only with respect to Codex hooks.
             let app_state = app.state::<AppState>().inner().clone();
-            let _ = remove_codex_hook_now();
-            let _ = clamp_session_end_hook_timeouts();
             if let Some(server) = spawn_app_server_bridge(app.handle().clone()) {
                 if let Ok(mut slot) = app_state.app_server.lock() {
                     *slot = Some(server);
@@ -14703,9 +14001,6 @@ pub fn run() {
             launch_external_app,
             open_url,
             open_workspace,
-            launch_paseo,
-            paseo_import_agent,
-            paseo_import_all_codex_sessions,
             get_balance,
             get_cc_switch_provider_balances,
             get_codex_info,
@@ -14734,8 +14029,8 @@ pub fn run() {
             set_skills_enabled,
             update_skills,
             delete_skills,
-            get_codex_hook_status,
-            install_codex_hook,
+            get_codex_monitor_status,
+            remove_legacy_hooks,
             get_computer_use_status,
             repair_computer_use
         ])
@@ -15671,48 +14966,85 @@ mod runtime_probe_tests {
     }
 
     #[test]
-    fn hook_repair_updates_atlas_and_isolates_paseo_failures() {
-        let mut hooks = serde_json::json!({
-            "hooks": {
-                "PostToolUse": [
-                    {"hooks": [{"type": "command", "command": "powershell old-atlas-hook.ps1"}]},
-                    {"hooks": [{
-                        "type": "command",
-                        "command": "paseo hooks codex PostToolUse",
-                        "commandWindows": "paseo hooks codex PostToolUse"
-                    }]}
-                ]
-            }
-        });
-        assert!(add_atlas_hooks(&mut hooks, "new-atlas-hook-command").expect("repair Atlas hook"));
-        let wrapper = Path::new("C:\\Users\\Test\\.codex\\atlas-paseo-hook.cmd");
-        assert!(harden_paseo_hooks(&mut hooks, wrapper));
-        let serialized = hooks.to_string();
-        assert!(serialized.contains("new-atlas-hook-command"));
-        assert!(serialized.contains("atlas-paseo-hook"));
-        assert!(!add_atlas_hooks(&mut hooks, "new-atlas-hook-command")
-            .expect("idempotent Atlas hook repair"));
-        assert!(!harden_paseo_hooks(&mut hooks, wrapper));
+    fn legacy_hook_cleanup_preserves_other_handlers_and_trust() {
+        let mut json = serde_json::json!({"hooks":{"PostToolUse":[
+            {"matcher":"atlas-hook","hooks":[
+                {"command":"\"C:\\Program Files\\Codex Atlas\\codex-atlas.exe\" --hook atlas-hook"},
+                {"command":"agent-light.cmd","timeout":7}]},
+            {"hooks":[{"command":"my-atlas-hook.cmd"}]},
+            {"hooks":[{"command":"powershell -File \"C:\\hooks\\atlas-hook.ps1\""}]}
+        ]}});
+        assert!(remove_atlas_hooks(&mut json));
+        assert_eq!(json["hooks"]["PostToolUse"].as_array().unwrap().len(), 2);
+        assert_eq!(json["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 7);
+        assert!(!remove_atlas_hooks(&mut json));
+        let config = r#"# atlas-hook is mentioned here
+model = "test"
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+command = "atlas-hook.cmd"
+[[hooks.Stop.hooks]]
+command = "agent-light.cmd"
+[[hooks.SessionEnd]]
+[[hooks.SessionEnd.hooks]]
+command = "sh /home/example/.codex/atlas-hook.sh"
+[hooks.state."atlas-hook"]
+enabled = true
+[features]
+hooks = true
+[projects."my workspace"]
+trust_level = "trusted"
+"#;
+        let text = remove_atlas_toml_hooks(config).unwrap().unwrap();
+        let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            doc["hooks"]["Stop"][0]["hooks"][0]["command"].as_str(),
+            Some("agent-light.cmd")
+        );
+        assert_eq!(
+            doc["hooks"]["state"]["atlas-hook"]["enabled"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            doc["projects"]["my workspace"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert!(!text.contains("atlas-hook.sh"));
+        assert!(remove_atlas_toml_hooks(&text).unwrap().is_none());
+        assert!(remove_atlas_toml_hooks("[hooks.state]\n")
+            .unwrap()
+            .is_none());
     }
 
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     #[test]
-    fn hook_cleanup_removes_only_atlas_handlers() {
-        let mut hooks = serde_json::json!({
-            "hooks": {
-                "PostToolUse": [
-                    {"hooks": [{"type": "command", "command": "old-atlas-hook.ps1"}]},
-                    {"hooks": [{"type": "command", "command": "agent-light-codex-signal.cmd"}]}
-                ]
-            }
-        });
-        assert!(remove_atlas_hooks(&mut hooks));
-        let serialized = hooks.to_string();
-        assert!(!serialized.contains("atlas-hook"));
-        assert!(serialized.contains("agent-light-codex-signal.cmd"));
-        let inline = "[[hooks.PostToolUse]]\ncommand = \"agent-light\"\n\n[[hooks.PostToolUse]]\ncommand = \"powershell atlas-hook.ps1\"\n";
-        let cleaned = remove_atlas_toml_hooks(inline);
-        assert!(cleaned.contains("agent-light"));
-        assert!(!cleaned.contains("atlas-hook"));
+    fn npm_native_cli_and_shim_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("atlas-cli-{}-{}", std::process::id(), now_ms()));
+        let native=root.join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        let shim = root.join("codex.cmd");
+        fs::write(&shim, "").unwrap();
+        assert_eq!(installed_codex_at(&root), Some(shim.clone()));
+        fs::write(&native, "").unwrap();
+        assert_eq!(installed_codex_at(&root), Some(native));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "manual test with a locally installed Codex CLI"]
+    fn installed_cli_matches_codex_cmd() {
+        let version = |program: &str| {
+            let output = output_command(program, &["--version".to_string()]).unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        let executable = codex_executable();
+        let actual = version(&executable);
+        println!("{} ({})", actual, executable);
+        assert!(actual.starts_with("codex-cli "));
+        assert_eq!(actual, version("codex.cmd"));
     }
 
     #[test]
@@ -15914,59 +15246,15 @@ mod runtime_probe_tests {
     }
 
     #[test]
-    fn config_feature_update_is_idempotent() {
-        let original = "model = \"gpt-5\"\n\n[features]\n# keep this\n";
-        let updated = enable_codex_hooks_in_config(original);
-        assert!(config_hooks_enabled(&updated));
-        assert!(updated.contains("hooks = true"));
-        assert!(!updated.contains("codex_hooks"));
-        assert_eq!(enable_codex_hooks_in_config(&updated), updated);
-
-        let without_section = enable_codex_hooks_in_config("model = \"gpt-5\"\n");
-        assert!(config_hooks_enabled(&without_section));
-        assert!(without_section.contains("[features]"));
-
-        assert!(config_hooks_enabled("model = \"gpt-5\"\n"));
-        assert!(!config_hooks_enabled("[features]\nhooks = false\n"));
-        let migrated = enable_codex_hooks_in_config("[features]\ncodex_hooks = false\n");
-        assert!(config_hooks_enabled(&migrated));
-        assert!(!migrated.contains("codex_hooks"));
-    }
-
-    #[test]
-    fn session_end_hook_timeouts_are_clamped_without_touching_other_events() {
-        let mut root = serde_json::json!({
-            "hooks": {
-                "SessionEnd": [
-                    {"hooks": [{"type": "command", "command": "one", "timeout": 5}]},
-                    {"hooks": [{"type": "command", "command": "two", "timeout": 3}, {"type": "command", "command": "three", "timeout": 9}]}
-                ],
-                "PostToolUse": [{"hooks": [{"type": "command", "command": "tool", "timeout": 12}]}]
-            }
+    fn unrelated_hook_configuration_is_left_alone() {
+        let config = "[features]\nhooks = false\n[hooks.state.\"atlas-hook\"]\nenabled = false\n";
+        assert!(remove_atlas_toml_hooks(config).unwrap().is_none());
+        let mut json = serde_json::json!({
+            "hooks": {"SessionEnd":[{"hooks":[{"type":"command","command":"other.cmd","timeout":9}]}]}
         });
-        assert!(clamp_session_end_hook_timeouts_in_value(&mut root));
-        assert_eq!(root["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"], 3);
-        assert_eq!(root["hooks"]["SessionEnd"][1]["hooks"][0]["timeout"], 3);
-        assert_eq!(root["hooks"]["SessionEnd"][1]["hooks"][1]["timeout"], 3);
-        assert_eq!(root["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 12);
-        assert!(!clamp_session_end_hook_timeouts_in_value(&mut root));
-    }
-
-    #[test]
-    fn inline_hook_install_uses_one_toml_representation() {
-        let original = "[[hooks.PostToolUse]] # existing tool hook\nmatcher = \"Bash\"\n";
-        assert!(config_has_inline_hooks(original));
-        let updated = add_atlas_toml_hooks(original, "powershell atlas-hook.ps1")
-            .expect("append Atlas hooks");
-        for event in ATLAS_HOOK_EVENTS {
-            assert!(toml_has_atlas_hook_for_event(&updated, event));
-        }
-        assert_eq!(
-            add_atlas_toml_hooks(&updated, "powershell atlas-hook.ps1")
-                .expect("repair Atlas hooks"),
-            updated
-        );
-        assert!(config_has_inline_hooks("[hooks] # inline table\n"));
+        let original = json.clone();
+        assert!(!remove_atlas_hooks(&mut json));
+        assert_eq!(json, original);
     }
 
     #[test]
@@ -16032,7 +15320,6 @@ mod runtime_probe_tests {
             session_id: "session".to_string(),
             event_name: "stop".to_string(),
             state: "completed".to_string(),
-            cwd: None,
             updated_at_ms: 1_000,
             requires_attention: false,
             explicit_timestamp: true,
@@ -16060,7 +15347,6 @@ mod runtime_probe_tests {
             session_id: "session".to_string(),
             event_name: "stop".to_string(),
             state: "completed".to_string(),
-            cwd: None,
             updated_at_ms: 3_000,
             requires_attention: false,
             explicit_timestamp: true,
