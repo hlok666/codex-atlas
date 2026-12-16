@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  预览或清理当前 Codex Atlas 仓库的本地构建产物。
+  预览或清理 Codex Atlas 项目产物和当前 Windows 用户的 Atlas 缓存。
 .EXAMPLE
   .\Clean-Atlas.ps1
 .EXAMPLE
@@ -10,13 +10,21 @@
   .\Clean-Atlas.ps1 -Apply
 .EXAMPLE
   .\Clean-Atlas.ps1 -Deep -Apply
+.EXAMPLE
+  .\Clean-Atlas.ps1 -Scope User
+.EXAMPLE
+  .\Clean-Atlas.ps1 -Scope All -Deep -Apply
 .NOTES
+  -Scope 默认 Project 仅项目。User 仅用户目录。All 同时清理两处。
+  User 包含过期更新包、7 天前的临时文件、30 天前的 Hook 日志和已退出的 Atlas 网页缓存。
   -Apply 永久删除预览范围内的文件。请在构建结束后运行。
   -Deep 包含 node_modules、生成的协议文件和测试截图，下次构建前运行 npm ci。
   保留当前及更高版本的安装包、无法判断版本的安装包、签名材料和 Git 跟踪文件。
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
+    [ValidateSet('Project','User','All')]
+    [string]$Scope = 'Project',
     [switch]$Apply,
     [switch]$Deep,
     [switch]$List
@@ -136,7 +144,7 @@ function Test-AtlasOldArtifactZip([IO.FileInfo]$File) {
     } catch { return $false }
 }
 
-$aapt = Find-AtlasAapt
+$aapt = if ($Scope -ne 'User') { Find-AtlasAapt }
 $plan = [Collections.Generic.List[object]]::new()
 $summary = @{}
 $stats = @{ Kept = 0; Links = 0; Failed = 0; Removed = 0; Bytes = 0L }
@@ -220,9 +228,96 @@ function Add-AtlasDirectory([IO.DirectoryInfo]$Dir, [string]$Group) {
         if ($List -or $category -eq '过期安装包') { Write-Host "  $path" }
     }
     if ($files.Count -or $canPrune) {
-        $plan.Add([pscustomobject]@{ Path = $Dir.FullName; Files = $files; Prune = $canPrune })
+        $plan.Add([pscustomobject]@{ Path = $Dir.FullName; Files = $files; Prune = $canPrune; UserCache = $false })
     }
     return $canPrune
+}
+
+# Windows user data is opt-in. Only fixed directories and recognized filenames
+# qualify. Do not walk .codex, WebView profiles or shared development caches.
+function Test-AtlasUserDirectory([string]$Path) {
+    if (!$userDirs.ContainsKey($Path)) { return $false }
+    $dir = [IO.DirectoryInfo]::new($Path)
+    while ($null -ne $dir) {
+        if (!$dir.Exists -or ($dir.Attributes -band $reparse) -or
+            [IO.Directory]::Exists((Join-Path $dir.FullName '.git')) -or
+            [IO.File]::Exists((Join-Path $dir.FullName '.git'))) { return $false }
+        $dir = $dir.Parent
+    }
+    return $true
+}
+
+function Test-AtlasRunning {
+    return [bool](Get-Process -Name 'codex-atlas','Codex Atlas' -ErrorAction SilentlyContinue)
+}
+
+function Add-AtlasUserCache {
+    $weekAgo = [datetime]::UtcNow.AddDays(-7)
+    $monthAgo = [datetime]::UtcNow.AddDays(-30)
+    $running = Test-AtlasRunning
+    $busyBytes = 0L
+    foreach ($dir in $userDirs.Keys) {
+        if (!(Test-AtlasUserDirectory $dir)) { continue }
+        $kind = $userDirs[$dir]
+        $files = [Collections.Generic.List[IO.FileInfo]]::new()
+        foreach ($item in ([IO.DirectoryInfo]::new($dir)).EnumerateFiles()) {
+            if ($item.Attributes -band $reparse) { $stats.Links++; continue }
+            if ($kind -eq 'updates') {
+                if ($item.Name -notmatch '^Codex[ .-]Atlas_(\d+\.\d+\.\d+)_(?:x64|x86|arm64)-setup\.exe(\.part)?$') { continue }
+                if ([version]$Matches[1] -ge $current -or
+                    ($item.Extension -eq '.part' -and $item.LastWriteTimeUtc -ge $weekAgo)) {
+                    $stats.Kept++
+                    continue
+                }
+                $category = '用户目录 · 过期更新包'
+            } elseif ($kind -eq 'state') {
+                if ($item.Name -match '^\.(atlas-(?:mobile-sync-state\.json|floating-window\.json|floating-window-skin\.txt))\.tmp-\d{13}$' -and
+                    $item.LastWriteTimeUtc -lt $weekAgo) {
+                    # Retain possible recovery data if the primary file is missing or empty.
+                    $primary = [IO.FileInfo]::new((Join-Path $dir $Matches[1]))
+                    if (!$primary.Exists -or ($primary.Attributes -band $reparse) -or !$primary.Length -or
+                        ($item.Length -gt 0 -and $primary.LastWriteTimeUtc -lt $item.LastWriteTimeUtc)) { continue }
+                    $category = '用户目录 · 历史临时文件'
+                } elseif ($item.Name -match '^atlas-hook-events\.jsonl(?:\.\d+)?$' -and $item.LastWriteTimeUtc -lt $monthAgo) {
+                    $category = '用户目录 · 旧 Hook 日志'
+                } else { continue }
+            } else {
+                if ($item.Name -notmatch '^(?:data_\d+|f_[0-9a-f]{6,}|[0-9a-f]{16}_[0-9s]|index|the-real-index|journal\.baj|snapshot\.baf)$') { continue }
+                if ($running) { $busyBytes += $item.Length; continue }
+                $category = '用户目录 · WebView 缓存'
+            }
+            $files.Add($item)
+            if (!$summary.ContainsKey($category)) { $summary[$category] = @{ Count = 0; Bytes = 0L } }
+            $summary[$category].Count++
+            $summary[$category].Bytes += $item.Length
+            if ($List -or $kind -eq 'updates') { Write-Host "  $($item.FullName)" }
+        }
+        if ($files.Count) {
+            $plan.Add([pscustomobject]@{ Path = $dir; Files = $files; Prune = $false; UserCache = $true })
+        }
+    }
+    if ($busyBytes) {
+        Write-Host ('Atlas 正在运行，已跳过 {0:N1} MiB WebView 缓存。完全退出后可再运行。' -f ($busyBytes / 1MB))
+    }
+}
+
+$userDirs = @{}
+if ($Scope -ne 'Project') {
+    $localData = [Environment]::GetFolderPath('LocalApplicationData')
+    $userProfileDir = [Environment]::GetFolderPath('UserProfile')
+    if (!$localData -or !$userProfileDir) { throw '无法确认当前用户目录。' }
+    $userDirs[(Join-Path $localData 'codex-atlas\updates')] = 'updates'
+    $userDirs[(Join-Path $userProfileDir '.codex')] = 'state'
+    $webView = Join-Path $localData 'com.codexatlas.desktop\EBWebView'
+    foreach ($cacheDir in @(
+        'GrShaderCache','ShaderCache','Default\GPUCache','Default\DawnGraphiteCache','Default\DawnWebGPUCache',
+        'Default\Cache\Cache_Data','Default\Cache\No_Vary_Search','Default\Code Cache\js',
+        'Default\Code Cache\js\index-dir','Default\Code Cache\wasm','Default\Code Cache\wasm\index-dir'
+    )) {
+        $userDirs[(Join-Path $webView $cacheDir)] = 'webview'
+    }
+    Write-Host "Atlas 用户目录  |  $localData  |  $userProfileDir\.codex"
+    Add-AtlasUserCache
 }
 
 $groups = [ordered]@{
@@ -238,8 +333,11 @@ if ($Deep) {
 } else {
     $groups['前端构建'] += @('node_modules/.vite','node_modules/.vite-temp')
 }
-Write-Host "Codex Atlas $current  |  $root"
-if (!$aapt) { Write-Host '未找到 Android SDK 的 aapt，保留所有 APK。' }
+if ($Scope -eq 'User') { $groups.Clear() }
+else {
+    Write-Host "Codex Atlas $current  |  $root"
+    if (!$aapt) { Write-Host '未找到 Android SDK 的 aapt，保留所有 APK。' }
+}
 foreach ($entry in $groups.GetEnumerator()) {
     foreach ($relative in $entry.Value) {
         $path = Join-Path $root $relative
@@ -257,16 +355,28 @@ foreach ($label in ($summary.Keys | Sort-Object)) {
     $count += $row.Count
     Write-Host ('{0,10:N1} MiB  {1,7}  {2}' -f ($row.Bytes / 1MB), $row.Count, $label)
 }
-Write-Host ('共 {0} 个文件，预计可释放 {1:N2} GiB。保留安装包 {2} 个，跳过链接 {3} 个。' -f $count, ($total / 1GB), $stats.Kept, $stats.Links)
+Write-Host ('共 {0} 个文件，预计可释放 {1:N1} MiB。保留安装包 {2} 个，跳过链接 {3} 个。' -f $count, ($total / 1MB), $stats.Kept, $stats.Links)
 if (!$Apply) {
-    Write-Host '当前仅预览。添加 -Apply 执行清理，添加 -Deep 包含前端依赖、协议临时文件和测试截图。'
+    Write-Host '当前仅预览。添加 -Apply 执行清理。-Scope User 只处理用户缓存，-Scope All 同时处理项目和用户缓存。'
     return
 }
-if (!$plan.Count -or !$PSCmdlet.ShouldProcess($root, "永久删除 $count 个文件并移除空构建目录")) { return }
+$target = switch ($Scope) {
+    'Project' { $root }
+    'User' { "$localData 和 $userProfileDir\.codex 中的 Atlas 缓存" }
+    'All' { "$root 及 $localData 和 $userProfileDir\.codex 中的 Atlas 缓存" }
+}
+if (!$plan.Count -or !$PSCmdlet.ShouldProcess($target, "永久删除 $count 个文件并移除空构建目录")) { return }
 
 # Revalidate parents and each planned file. Never recursively remove a directory.
 foreach ($batch in $plan) {
-    if (!(Test-AtlasDirectory $batch.Path)) {
+    if ($batch.UserCache) {
+        if (!(Test-AtlasUserDirectory $batch.Path) -or
+            ($userDirs[$batch.Path] -eq 'webview' -and (Test-AtlasRunning))) {
+            $stats.Failed++
+            Write-Warning "目录已变更或 Atlas 正在运行，跳过 $($batch.Path)"
+            continue
+        }
+    } elseif (!(Test-AtlasDirectory $batch.Path)) {
         $stats.Failed++
         Write-Warning "目录已变更，跳过 $($batch.Path)"
         continue
@@ -296,5 +406,5 @@ foreach ($batch in $plan) {
         }
     }
 }
-Write-Host ('已清理 {0} 个文件，合计 {1:N2} GiB，异常跳过 {2} 项。' -f $stats.Removed, ($stats.Bytes / 1GB), $stats.Failed)
+Write-Host ('已清理 {0} 个文件，合计 {1:N1} MiB，异常跳过 {2} 项。' -f $stats.Removed, ($stats.Bytes / 1MB), $stats.Failed)
 if ($stats.Failed) { throw '部分项目未清理，请查看上方提示。' }
